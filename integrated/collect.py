@@ -124,6 +124,12 @@ def collect(request, progress):
         else:
             result = run_url_workflow(db, ROOT, payload, team=True)
             clips = selected(db, batch)
+        # Use only this run's automatic text, never a later human transcript edit.
+        texts = dict(db.execute("""SELECT d.candidate_id,d.transcript
+            FROM clip_selection_decisions d JOIN batch_items b USING(run_id)
+            WHERE b.batch_id=? AND d.decision_status='selected'""", (batch,)))
+        for clip in clips:
+            clip["speech"] = texts.get(clip["candidate_id"]) or ""
         downloads = result["downloads"]["items"]
         processed = result["batch"]["items"]
         return dict(status="complete", clips=clips,
