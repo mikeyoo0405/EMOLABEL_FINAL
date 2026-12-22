@@ -1,0 +1,35 @@
+# Private local inputs and results
+data/
+models/
+output/
+work/
+.venv*/
+.env*
+__pycache__/
+*.pyc
+*.sqlite*
+*.db*
+*.mp4
+*.wav
+*.onnx
+*.pt
+*.ckpt
+*.safetensors
+*.bin
+*.log
+*.zip
+*.pem
+*.key
+*.json
+!/integrated/original_sha256.json
+!/scripts/model_hashes.json
+.bootstrap/
+*.tar
+*.tar.gz
+# Team already owns the original lab snapshot. Keep local copies untracked.
+/integrated/app/
+/integrated/static/
+/integrated/test_portability.py
+/integrated/tools/
+/integrated/pyproject.toml
+/integrated/uv.lock

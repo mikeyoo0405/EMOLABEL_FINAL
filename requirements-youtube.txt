@@ -1,0 +1,3 @@
+# PyPI: https://pypi.org/project/yt-dlp/2026.10.26/
+# License: Unlicense. Python 3.12 compatible. Media access remains subject to source rights/terms.
+yt-dlp==2026.10.26

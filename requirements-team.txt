@@ -1,0 +1,17 @@
+# Ubuntu CPU. The optional gated pyannote pipeline is not used.
+torch
+torchaudio
+fastapi>=0.115
+pydantic>=2
+uvicorn[standard]
+librosa>=0.11
+faster-whisper==1.2.1
+ctranslate2==4.8.2
+numpy
+opencv-python-headless==5.1.0.95
+python-dotenv
+silero-vad==6.2.3
+soundfile
+speechbrain==1.1.0
+transformers==5.15.1
+yt-dlp==2026.10.26

@@ -1,0 +1,13 @@
+{
+  "integrated/data/models/huggingface/hub/models--audeering--wav2vec2-large-robust-24-ft-age-gender/refs/main": "f59360985eb82e427288f6bdebefab7942790ff3136778f4eea53a2bed40ca72",
+  "integrated/data/models/huggingface/hub/models--audeering--wav2vec2-large-robust-24-ft-age-gender/snapshots/bad2737f529168bc3d3fcd97edfaba9583c7d36d/config.json": "ba3723c2258e4d5531e0fb51956d7b64389cfebeadc311e96df10c312a1c08b2",
+  "integrated/data/models/huggingface/hub/models--audeering--wav2vec2-large-robust-24-ft-age-gender/snapshots/bad2737f529168bc3d3fcd97edfaba9583c7d36d/model.safetensors": "5868cc9548a1dba701654ae4e0599104ba734eb0b3f0a03384f9180d2dfb06a5",
+  "integrated/data/models/huggingface/hub/models--audeering--wav2vec2-large-robust-24-ft-age-gender/snapshots/bad2737f529168bc3d3fcd97edfaba9583c7d36d/preprocessor_config.json": "60ca5a31e13f69ee2fbf147504c8676db5f6398fd7a6b12294341dff838edfcf",
+  "integrated/data/models/huggingface/hub/models--audeering--wav2vec2-large-robust-24-ft-age-gender/snapshots/bad2737f529168bc3d3fcd97edfaba9583c7d36d/vocab.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+  "integrated/data/models/huggingface/hub/models--speechbrain--spkrec-ecapa-voxceleb/refs/main": "1982bdc19b675a6cbaa549f6113368dfaeae25557106a331b630b54da0462768",
+  "integrated/data/models/huggingface/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/classifier.ckpt": "fd9e3634fe68bd0a427c95e354c0c677374f62b3f434e45b78599950d860d535",
+  "integrated/data/models/huggingface/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/embedding_model.ckpt": "0575cb64845e6b9a10db9bcb74d5ac32b326b8dc90352671d345e2ee3d0126a2",
+  "integrated/data/models/huggingface/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/hyperparams.yaml": "6f78854fa04ba59e761437b76a2575d3aba5e5016de3e9b69f0c9a5077fb1a41",
+  "integrated/data/models/huggingface/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/label_encoder.txt": "e13c3a167bb4112685670ee896d20e2b565af16b3a4ceeaa8689fa4d22adb8b9",
+  "integrated/data/models/huggingface/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/mean_var_norm_emb.ckpt": "cd70225b05b37be64fc5a95e24395d804231d43f74b2e1e5a513db7b69b34c33"
+}
