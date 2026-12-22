@@ -12,14 +12,18 @@ const fields = {select:{value:'urls'}, textarea:{value:'https://youtu.be/abcdefg
   input:{value:'10',parentElement:{},reportValidity:()=>true},button:{},span:{}};
 let toggle, input, extracted, prelabels=0, loads=0, saved=false, reply;
 const list = {items:[],replaceChildren(){this.items=[];this.btn=null},append(b){this.btn=b;this.items.push(b)}};
-const state = {config:{},pendingOverwrite:true};
+const state = {config:{},pendingOverwrite:true, genderLabel:{},emotionLabel:{}};
+const badges=[];
 const el = new Proxy({}, {get(obj,k){return obj[k] ||= {}}});
 const context = {
   setTimeout,clearTimeout,state,el,confirm:()=>true,
   localStorage:{getItem(){},setItem(){}},
-  document:{createElement:()=>({style:{},querySelector:k=>fields[k],lastElementChild:list}),
+  resetLabelPanel(){state.clipId=null},getRadio(){return null},setRadio(){},updateSaveEnabled(){},
+  document:{createElement:()=>({style:{},setAttribute(){},append(node){if (!node.appended) badges.push(node);node.appended=true},querySelector:k=>fields[k],lastElementChild:list}),
     querySelector:()=>({append(b){toggle=b},after(){}})},
   async api(url,opts){
+    if(url==='/team/models') return {text:'missing', audio:'configured'};
+    if(url.startsWith('/team/manual/'))return {combined:{label:'happy'}};
     if(url==='/automation'){input=JSON.parse(opts.body);return {batch:'job'}}
     if(url==='/automation/job')return reply || {status:'complete',clips:[{video_id:'abcdefghijk',start_ms:1250,end_ms:5000}]};
     assert.equal(url,'/api/videos/abcdefghijk/extract');
@@ -74,5 +78,53 @@ vm.runInNewContext(part('function updateRegionReadout()', 'function nudge(')+
   assert.match(fields.span.textContent,/7개 부족/);
   assert.equal(list.items.length,3);
   assert.equal(loads,2);
+  saved=false;
+  let reviews=0;
+  const radios={};
+  Object.assign(context,{renderQC(){},updateSaveEnabled(){},setRadio(k,v){radios[k]=v}});
+  Object.assign(state,{genderLabel:{female:'여성'},emotionLabel:{happy:'행복',sad:'슬픔'}});
+  const api=context.api;
+  context.api=async(url,opts)=>{
+    if(url!=='/automation/job/review/0')return api(url,opts);
+    assert.equal(opts.method,'POST');
+    reviews++;
+    return {clip_id:'team',gender:'female',emotion:'happy',transcript:'오늘',disagreement:true,
+      models:{text:{label:'sad'},audio:{label:'happy'},combined:{label:'happy'}}};
+  };
+  reply.clips=[{video_id:'abcdefghijk',start_ms:1250,end_ms:5000,team_status:'review'}];
+  Object.assign(reply.clips[0], {gender:'female',models:{text:{label:'sad'},audio:{label:'happy'},combined:{label:'happy'}}});
+  await fields.button.onclick();
+  assert.match(list.btn.textContent,/텍스트 슬픔 · 음성 행복 · 통합 행복/);
+  await Promise.all([list.btn.onclick(),list.btn.onclick()]);
+  assert.equal(reviews,1);
+  assert.equal(state.clipId,'team');
+  assert.equal(el.transcript.value,'오늘');
+  assert.deepEqual(radios,{gender:'female',emotion:'happy'});
+  assert.match(el.genderInfo.textContent,/불일치/);
+  assert.deepEqual(badges.filter((_,i)=>i%2===0).map(x=>x.textContent),
+    ['여성','슬픔','행복','행복 · 불일치, 검수 필요']);
+  context.getRadio = ()=>'sad';
+  el.saveStatus.textContent='team 저장 완료';
+  context.resetLabelPanel();
+  assert.match(badges[6].textContent,/행복 · 불일치, 검수 필요 · 저장 완료 슬픔/);
+  assert.match(list.btn.textContent,/저장 완료 슬픔/);
+  context.resetLabelPanel();
+  assert.equal(badges[2].textContent,'설정 필요');
+  assert.equal(badges[4].textContent,'설정됨');
+  state.clipId='manual';
+  context.getRadio = k => k==='emotion' ? 'sad' : 'female';
+  radios.emotion='sad';
+  await context.prelabel('manual');
+  assert.equal(radios.emotion,'sad');
+  assert.equal(badges[6].textContent,'행복');
+  assert.equal(prelabels,2);
+  context.resetLabelPanel();
+  const outside={status:'abstained',label:null,reason:'unsupported_emotion'};
+  reply.clips[0].models={text:{...outside,native:'두려움'},audio:{...outside,native:'두려움'},combined:outside};
+  reply.clips[0].saved=true;
+  reply.clips[0].confirmed='neutral';
+  await fields.button.onclick();
+  assert.match(list.btn.textContent,/원분류 1위 두려움.*보류 .*4종 외.*저장 완료 neutral/);
+  assert.equal(state.busy,false);
   console.log('Integrated UI handoff PASS');
 })().catch(e=>{console.error(e);process.exitCode=1});
