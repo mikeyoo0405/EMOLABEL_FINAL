@@ -33,5 +33,6 @@ if [[ "${1:-}" == "--test" ]]; then
     .venv/bin/python smoke.py
     exit
 fi
-echo "EmoLabel integrated: http://127.0.0.1:8770"
-exec .venv/bin/python -m uvicorn bridge:app --host 127.0.0.1 --port 8770 --workers 1
+port="${EMOLABEL_TEAM_PORT:-8770}"
+echo "EmoLabel integrated: http://127.0.0.1:$port"
+exec .venv/bin/python -m uvicorn bridge:app --host 127.0.0.1 --port "$port" --workers 1

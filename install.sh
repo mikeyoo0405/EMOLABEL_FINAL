@@ -27,6 +27,10 @@ fi
 phase=assets
 if ! uv python find 3.12 >/dev/null 2>&1; then uv python install 3.12; fi
 "$(uv python find 3.12)" -B -m scripts.team_assets
+if [[ "${1:-}" == "--with-emotion" ]]; then
+    phase=emotion
+    "$(uv python find 3.12)" -B scripts/setup_emotion.py
+fi
 for envdir in .venv-vad .venv-extract integrated/.venv; do
     if [[ -e "$envdir" && ! -f "$envdir/.team-managed" ]] || [[ -L "$envdir" ]]; then
         echo "Existing environment preserved: $envdir. Use a fresh team checkout."
@@ -86,7 +90,7 @@ phase=tests
 PYTHONPATH=src .venv-vad/bin/python -B -m unittest discover -s tests
 if command -v node >/dev/null; then node tests/test_integrated_ui.cjs; else echo "Node missing: UI test skipped"; fi
 bash start_integrated.sh --test
-echo "Ready. http://127.0.0.1:8770"
+echo "Ready. http://127.0.0.1:${EMOLABEL_TEAM_PORT:-8770}"
 flock -u 9
 exec 9>&-
 exec bash start_integrated.sh
