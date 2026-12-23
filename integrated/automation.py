@@ -36,7 +36,7 @@ def read_job(batch):
 
 def public(job):
     data = {k: job[k] for k in ("batch","status","n","total","downloaded","reused","failed","reason","promo_skipped","target","shortfall_reason") if k in job}
-    data["clips"] = [{k: row[k] for k in ("video_id","title","start_ms","end_ms","flags") if k in row}
+    data["clips"] = [{k: row[k] for k in ("video_id","title","start_ms","end_ms","flags","team_status") if k in row}
                      for row in job.get("clips", [])]
     return data
 
@@ -66,7 +66,11 @@ def run(request):
             rc = proc.wait()
             if not final or (rc and final["status"] != "failed"):
                 final = dict(status="failed", reason="worker")
-            write_job(batch, final)
+        if final["status"] == "complete" and final.get("clips"):
+            import team_link
+            team_link.enrich(final, lambda n: write_job(batch, dict(
+                status="classifying", n=n, total=len(final["clips"]))))
+        write_job(batch, final)
     except Exception as exc:
         write_job(batch, dict(status="failed", reason=type(exc).__name__))
     finally:
