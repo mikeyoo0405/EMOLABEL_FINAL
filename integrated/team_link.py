@@ -1,6 +1,7 @@
 """Batch-scoped adapter. The two packages named app never share an interpreter."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,63 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = threading.Lock()
+CLASSIFY_LOCK = threading.Lock()
 LABELS = ("neutral", "angry", "sad", "happy")
+
+_PREFIX_NORMALIZE = ("decode_failed", "asr_failed", "gender_failed", "emotion_failed")
+_ALLOWED_REASONS = frozenset({
+    "no_audio", "audio_too_short", "digital_silence", "decode_failed",
+    "invalid_transcript_encoding", "asr_empty", "asr_failed", "no_transcript",
+    "gender_f0_fallback", "gender_uncertain", "gender_failed",
+    "model_disagreement", "emotion_failed", "worker_failed",
+    "audio_failed", "audio_abstained", "text_failed", "text_abstained",
+    "combined_failed", "combined_abstained", "combined_unresolved", "audio_unresolved",
+    *{
+        f"{kind}:{code}"
+        for kind in ("audio", "text", "combined")
+        for code in (
+            "model_unavailable", "model_not_configured", "invalid_configuration",
+            "missing_input", "inference_failed", "timeout", "invalid_output",
+            "unsupported_emotion", "tied_scores", "missing_valid_scores",
+            "unexpected_model", "invalid_scores", "model_abstained",
+            "model_missing", "dependency_missing", "checkpoint_load_failed",
+            "feature_extraction_failed", "inference_exception", "invalid_prediction",
+            "invalid_protocol_output", "executable_missing", "spawn_failed",
+            "nonzero_exit", "legacy_runner_error", "adapter_exception",
+            "invalid_request", "invalid_settings", "invalid_audio", "input_unreadable",
+        )
+    },
+})
+
+
+def _is_safe_path(path: Path) -> bool:
+    if path.is_symlink():
+        return False
+    is_junction = getattr(path, "is_junction", None)
+    return not (callable(is_junction) and is_junction())
+
+
+def public_reasons(result):
+    """Return deduplicated, whitelisted review reason codes without leaking internal details."""
+    raw = (result or {}).get("review_reasons") if isinstance(result, dict) else None
+    if not isinstance(raw, (list, tuple)):
+        raw = []
+    cleaned = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        code = item.strip()
+        for prefix in _PREFIX_NORMALIZE:
+            if code == prefix or code.startswith(prefix + ":"):
+                code = prefix
+                break
+        if code in _ALLOWED_REASONS and code not in seen:
+            seen.add(code)
+            cleaned.append(code)
+    if not cleaned and isinstance(result, dict) and result.get("status") == "error":
+        cleaned.append("worker_failed")
+    return cleaned
 
 
 def handoff(root, row):
@@ -77,29 +134,65 @@ _NATIVE_NAMES = {
 }
 
 
+_PROB_KEYS = ("neutral", "angry", "sad", "happy", "other")
+_GENDER_KEYS = ("female", "male", "child")
+
+
+def _validated_probs(probs, keys):
+    if (not isinstance(probs, dict) or set(probs) != set(keys)
+            or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1
+                   for v in probs.values())
+            or not math.isclose(math.fsum(probs.values()), 1.0, rel_tol=0, abs_tol=1e-3)):
+        return None
+    return {k: round(float(probs[k]), 4) for k in keys}
+
+
+def public_gender(result):
+    raw = (result or {}).get("gender") if isinstance(result, dict) else None
+    if not isinstance(raw, dict):
+        raw = {}
+    label = raw.get("label") if raw.get("label") in ("female", "male", "unknown") else "unknown"
+    probs = _validated_probs(raw.get("probs"), _GENDER_KEYS)
+    return {"label": label, "probs": probs}
+
+
 def display(result):
+    if not isinstance(result, dict):
+        result = {}
     parts = {}
     for kind in ("text","audio","combined"):
-        item = result.get(kind) or {}
+        item = result.get(kind) if isinstance(result.get(kind), dict) else {}
         status = item.get("status")
-        if (item.get("diagnostic") or {}).get("code") in ("model_not_configured","invalid_configuration"):
+        diag = item.get("diagnostic") if isinstance(item.get("diagnostic"), dict) else {}
+        if diag.get("code") in ("model_not_configured","invalid_configuration"):
             status = "missing"
         if status not in ("ok","failed","missing","abstained"):
             status = "failed" if result.get("status") == "error" else "pending"
         label = item.get("label")
         parts[kind] = {"status":status, "label":label if status == "ok" and label in LABELS else None}
+        if status in ("ok", "abstained"):
+            probs = _validated_probs(item.get("probabilities"), _PROB_KEYS)
+            if probs is not None:
+                parts[kind]["probabilities"] = probs
         if status == "abstained":
             reason = item.get("reason")
             if reason in ("unsupported_emotion", "tied_scores", "missing_valid_scores"):
                 parts[kind]["reason"] = reason
             if reason == "unsupported_emotion" and kind != "combined":
-                native = item.get("native_scores") or {}
-                if native and all(type(v) in (int,float) and 0 <= v <= 1 for v in native.values()):
-                    winners = [k for k,v in native.items() if v == max(native.values())]
+                native = item.get("native_scores")
+                if (isinstance(native, dict) and native
+                        and all(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 1
+                                for v in native.values())):
+                    winners = [k for k, v in native.items() if isinstance(k, str) and v == max(native.values())]
                     if len(winners) == 1:
                         name = winners[0].rsplit("/",1)[-1].lower()
                         if name in _NATIVE_NAMES:
                             parts[kind]["native"] = _NATIVE_NAMES[name]
+    if parts["combined"]["status"] != "ok":
+        if parts["text"]["status"] == "ok" and parts["text"]["label"] in LABELS and parts["audio"]["status"] in ("failed", "missing"):
+            parts["combined"]["reference"] = {"modality": "text", "label": parts["text"]["label"]}
+        elif parts["audio"]["status"] == "ok" and parts["audio"]["label"] in LABELS and parts["text"]["status"] in ("failed", "missing"):
+            parts["combined"]["reference"] = {"modality": "audio", "label": parts["audio"]["label"]}
     return parts
 
 
@@ -122,10 +215,16 @@ def manual_result(row, runner):
     return {k:_public_record(v,k) for k,v in parts.items()}
 
 
+def _clean_utf8(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.encode("utf-8", "replace").decode("utf-8")
+
+
 def worker(directory):
     sys.path.insert(0, str(ROOT/"classifier"))
     settings(ROOT/"classifier/data/local-emotion.env")
-    from tools.classify_clips import predict, EmotionWorkers, media, asr
+    from tools.classify_clips import predict, EmotionWorkers
     rows = json.loads((directory/"input").read_text(encoding="utf8"))
     with EmotionWorkers() as runner:
         for i, row in enumerate(rows):
@@ -134,17 +233,15 @@ def worker(directory):
                     result = manual_result(row, runner)
                 else:
                     path = handoff(ROOT, row)
-                    text = row.get("speech", "").strip()
-                    if not text:
-                        try:
-                            wav = directory/f"{i}.wav"
-                            media.extract_wav16k(path, wav, 0, (row["end_ms"]-row["start_ms"])/1000)
-                            text = asr.transcribe(wav)["text"].strip()
-                        except Exception:
-                            text = ""
-                    result = predict(path, path.name, text, auto_asr=False, runner=runner)
-                    result["speech"] = text
-                    result["transcript_source"] = ("provided" if row.get("speech") else "whisper") if text else "missing"
+                    raw_speech = row.get("speech")
+                    provided = raw_speech if isinstance(raw_speech, str) else ""
+                    captured = {}
+                    result = predict(
+                        path, path.name, provided, auto_asr=True, runner=runner,
+                        on_transcript=lambda text: captured.__setitem__("speech", text),
+                    )
+                    result["speech"] = _clean_utf8(captured.get("speech", provided.strip()))
+                    result["analyzed_at"] = time.time_ns()
             except Exception as exc:
                 result = {"status":"error", "review_reasons":[type(exc).__name__]}
             tmp = directory/"writing"
@@ -152,14 +249,47 @@ def worker(directory):
             tmp.replace(directory/str(i))
 
 
-def classify(rows, progress, timeout=600):
+def _stop_process(proc):
+    if proc.poll() is not None:
+        return
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/taskkill.exe"
+        cmd = str(taskkill) if taskkill.is_file() else "taskkill.exe"
+        try:
+            subprocess.run([cmd, "/pid", str(proc.pid), "/t", "/f"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+_MAX_WORKER_REPLY_BYTES = 256 * 1024
+
+
+def _classify_unlocked(rows, progress, timeout=600):
     """One offline CPU worker per batch, bounded inactivity. Retain completed rows on failure."""
     if not rows:
         return
     progress(0)
+    batch_deadline = time.monotonic() + max(timeout, min(7200, timeout * max(1, len(rows))))
     with tempfile.TemporaryDirectory(dir=ROOT/"integrated/data") as tmp:
         directory = Path(tmp)
-        (directory/"input").write_text(json.dumps(rows), encoding="utf8")
+        (directory/"input").write_text(json.dumps(rows, allow_nan=False), encoding="utf8")
         env = dict(os.environ, CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="2",
                    MKL_NUM_THREADS="2", OPENBLAS_NUM_THREADS="1", HF_HUB_OFFLINE="1",
                    TRANSFORMERS_OFFLINE="1", PYTHON_DOTENV_DISABLED="1")
@@ -170,7 +300,7 @@ def classify(rows, progress, timeout=600):
         try:
             for i, row in enumerate(rows):
                 file = directory/str(i)
-                deadline = time.monotonic()+timeout
+                deadline = min(batch_deadline, time.monotonic() + timeout)
                 while not file.is_file():
                     if proc.poll() is not None:
                         if file.is_file():
@@ -179,52 +309,144 @@ def classify(rows, progress, timeout=600):
                     if time.monotonic() >= deadline:
                         raise TimeoutError("classifier timeout")
                     time.sleep(.25)
+                if file.stat().st_size > _MAX_WORKER_REPLY_BYTES:
+                    raise ValueError("oversized classifier reply")
                 row["team"] = json.loads(file.read_text(encoding="utf8"))
                 progress(i+1)
-            proc.wait(timeout=30)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
         finally:
-            if proc.poll() is None:
-                if os.name == "posix":
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                else:
-                    proc.kill()
-                proc.wait()
+            _stop_process(proc)
+
+
+def classify(rows, progress, timeout=600, *, _lock_held=False):
+    if not rows:
+        return
+    if _lock_held:
+        _classify_unlocked(rows, progress, timeout=timeout)
+        return
+    with CLASSIFY_LOCK:
+        _classify_unlocked(rows, progress, timeout=timeout)
 
 
 def enrich(job, progress):
     rows = job.get("clips", [])
+    started = time.perf_counter()
     try:
         classify(rows, progress)
     except Exception as exc:
         job["classifier_error"] = type(exc).__name__
+    finally:
+        job["classify_elapsed_s"] = round(time.perf_counter() - started, 6)
     for row in rows:
         row.setdefault("team", {"status":"error", "review_reasons":["worker_failed"]})
         row["team_status"] = row["team"]["status"]
 
 
-def review(original, row, root=ROOT):
+def _write_json_atomic(path, data):
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".prelabels.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    closed = False
+    try:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf8")
+        except BaseException:
+            os.close(fd)
+            closed = True
+            raise
+        with handle:
+            closed = True
+            handle.write(json.dumps(data, ensure_ascii=False, allow_nan=False))
+        os.replace(tmp_path, path)
+    except BaseException:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _should_update_prelabels(pre, result, incoming_ts, batch_id):
+    team_meta = pre.get("team_meta") if isinstance(pre, dict) else None
+    if not isinstance(team_meta, dict):
+        return False
+    if result.get("status") == "error":
+        return False
+    stored_ts = team_meta.get("analyzed_at")
+    stored_batch = team_meta.get("batch_id")
+    if type(stored_ts) is int:
+        if type(incoming_ts) is not int:
+            return False
+        if incoming_ts < stored_ts:
+            return False
+        if incoming_ts == stored_ts and stored_batch and batch_id and stored_batch != batch_id:
+            return False
+    elif incoming_ts is None and stored_batch and batch_id and stored_batch != batch_id:
+        return False
+    return True
+
+
+def review(original, row, root=ROOT, *, batch_id=None, clip_index=None, events_dir=None):
     """Publish the exact classified MP4 and original-compatible prelabels, never a human label."""
     path = handoff(root, row)
     store = original.store
     key = store.make_clip_id(row["video_id"], row["start_ms"]/1000, row["end_ms"]/1000)
     dest = store.clip_dir(key)
-    result = row["team"]
+    result = row["team"] if isinstance(row.get("team"), dict) else {}
+    raw_speech = result["speech"] if isinstance(result.get("speech"), str) else row.get("speech")
+    text = raw_speech if isinstance(raw_speech, str) else ""
+    gender_view = public_gender(result)
+    raw_gender = result.get("gender") if isinstance(result.get("gender"), dict) else {}
+    safe_engine = raw_gender.get("engine") if raw_gender.get("engine") in (
+        "audeering/wav2vec2-large-robust-24-ft-age-gender", "configured-gender-model", "f0-heuristic"
+    ) else None
+    gender = {
+        **({"engine": safe_engine} if safe_engine else {}),
+        "label": gender_view["label"],
+        "probs": gender_view["probs"],
+    }
+    incoming_ts = result.get("analyzed_at") if type(result.get("analyzed_at")) is int else None
+    meta = {"batch_id": batch_id, "analyzed_at": incoming_ts}
+    label = result.get("emotion")
+    reasons = public_reasons(result)
+    models_view = display(result)
     with LOCK:
-        if dest.is_symlink() or store.read_annotation(key) is not None:
+        if not _is_safe_path(dest) or store.read_annotation(key) is not None:
             raise ValueError("already saved")
         if dest.exists():
+            if dest.resolve() != dest:
+                raise ValueError("unsafe clip directory")
             video = store.clip_video_path(key)
-            if video.is_symlink() or not video.is_file() or not store.clip_wav_path(key).is_file():
+            wav_file = store.clip_wav_path(key)
+            if (not _is_safe_path(video) or not video.is_file()
+                    or not _is_safe_path(wav_file) or not wav_file.is_file()):
                 raise ValueError("incomplete clip")
             with video.open("rb") as f:
                 if hashlib.file_digest(f, "sha256").hexdigest() != row["clip_hash"]:
                     raise ValueError("different clip")
             pre = store.read_prelabels(key)
-            if not pre:
+            if not isinstance(pre, dict) or not pre:
                 raise ValueError("missing prelabels")
+            if _should_update_prelabels(pre, result, incoming_ts, batch_id):
+                base_asr = pre.get("asr") if isinstance(pre.get("asr"), dict) else {
+                    "engine": "faster-whisper", "model": "turbo", "language": "ko", "segments": []
+                }
+                updated_asr = dict(base_asr, text=text)
+                updated_pre = {
+                    **pre,
+                    "asr": updated_asr,
+                    "gender": gender,
+                    "team_meta": meta,
+                }
+                if updated_pre != pre:
+                    if store.read_annotation(key) is not None:
+                        raise ValueError("already saved")
+                    _write_json_atomic(dest/"prelabels.json", updated_pre)
+                    pre = updated_pre
         else:
             with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
                 stage = Path(tmp)/"clip"
@@ -235,20 +457,40 @@ def review(original, row, root=ROOT):
                     if hashlib.file_digest(f, "sha256").hexdigest() != row["clip_hash"]:
                         raise ValueError("changed clip")
                 original.media.extract_wav16k(video, wav, 0, (row["end_ms"]-row["start_ms"])/1000)
-                text = result.get("speech") or row.get("speech", "")
-                gender = result.get("gender") or {"label":"unknown","probs":None}
                 pre = {"asr":dict(engine="faster-whisper", model="turbo", language="ko",
                                    text=text, segments=[]), "gender":gender,
-                       "qc":original.qc.run(video, wav)}
+                       "qc":original.qc.run(video, wav), "team_meta": meta}
                 (stage/"prelabels.json").write_text(json.dumps(pre, ensure_ascii=False, allow_nan=False),encoding="utf8")
                 stage.rename(dest)
-    label = result.get("emotion")
+        if batch_id is not None:
+            import analytics
+            target_events = events_dir if events_dir is not None else (root / "integrated/data/automation/review_events")
+            try:
+                analytics.record_review_event(
+                    target_events,
+                    clip_id=key,
+                    source="auto",
+                    batch_id=batch_id,
+                    clip_index=clip_index,
+                    clip_hash=row.get("clip_hash"),
+                    analyzed_at=incoming_ts,
+                    models=models_view,
+                    gender=gender_view,
+                    emotion=label if label in LABELS else None,
+                    review_reasons=reasons,
+                    transcript_source=result.get("transcript_source"),
+                )
+            except (OSError, ValueError) as exc:
+                print(f"review_event warning ({key}): {type(exc).__name__}", file=sys.stderr)
     unavailable = any(((result.get(kind) or {}).get("diagnostic") or {}).get("code")
-                      in {"model_not_configured", "invalid_configuration"} for kind in ("audio","text"))
-    return dict(clip_id=key, transcript=pre["asr"]["text"], gender=pre["gender"]["label"],
-                qc=pre["qc"], emotion=label if label in LABELS else None,
-                needs_config=unavailable, models=display(result),
-                disagreement="model_disagreement" in result.get("review_reasons", []))
+                      in {"model_not_configured", "invalid_configuration"} for kind in ("audio","text")
+                      if isinstance(result.get(kind), dict))
+    return dict(clip_id=key, transcript=text, gender=gender_view["label"],
+                gender_probs=gender_view["probs"],
+                qc=pre.get("qc"), emotion=label if label in LABELS else None,
+                needs_config=unavailable, models=models_view,
+                review_reasons=reasons,
+                disagreement="model_disagreement" in reasons)
 
 
 if __name__ == "__main__":

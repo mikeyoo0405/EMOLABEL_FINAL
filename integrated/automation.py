@@ -25,13 +25,35 @@ def job_file(batch):
 
 def write_job(batch, status):
     path = job_file(batch)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(dict(status, batch=batch)), encoding="utf8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{batch}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    closed = False
+    try:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf8")
+        except BaseException:
+            os.close(fd)
+            closed = True
+            raise
+        with handle:
+            closed = True
+            handle.write(json.dumps(dict(status, batch=batch), allow_nan=False))
+        os.replace(tmp, path)
+    except BaseException:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def read_job(batch):
-    return json.loads(job_file(batch).read_text(encoding="utf8"))
+    path = job_file(batch)
+    if path.is_symlink() or not path.is_file():
+        raise FileNotFoundError("missing job file")
+    return json.loads(path.read_text(encoding="utf8"))
 
 
 def public(job):
@@ -46,10 +68,18 @@ def run(request):
     try:
         env = dict(os.environ, PYTHONPATH=str(ROOT/"src"), PYTHONUNBUFFERED="1",
                    EMOLABEL_SER_ENABLED="0", EMOLABEL_CLIP_SCREEN="1", CUDA_VISIBLE_DEVICES="", HF_HUB_OFFLINE="1")
-        with subprocess.Popen([str(ROOT/".venv-vad/bin/python"), "-B", str(HERE/"collect.py")],
-                cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                text=True, encoding="utf-8") as proc:
-            proc.stdin.write(json.dumps(request))
+        for secret_key in ("HF_TOKEN", "EMOLABEL_HF_TOKEN"):
+            env.pop(secret_key, None)
+        proc = subprocess.Popen(
+            [str(ROOT/".venv-vad/bin/python"), "-B", str(HERE/"collect.py")],
+            cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, encoding="utf-8",
+        )
+        watchdog = threading.Timer(7200, proc.kill)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            proc.stdin.write(json.dumps(request, allow_nan=False))
             proc.stdin.close()
             final = None
             for line in proc.stdout:
@@ -63,16 +93,30 @@ def run(request):
                     final = event
                 elif event.get("status") in ("download","analysis"):
                     write_job(batch, event)
-            rc = proc.wait()
+            rc = proc.wait(timeout=30)
             if not final or (rc and final["status"] != "failed"):
                 final = dict(status="failed", reason="worker")
+        finally:
+            watchdog.cancel()
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
         if final["status"] == "complete" and final.get("clips"):
             import team_link
             team_link.enrich(final, lambda n: write_job(batch, dict(
                 status="classifying", n=n, total=len(final["clips"]))))
         write_job(batch, final)
-    except Exception as exc:
-        write_job(batch, dict(status="failed", reason=type(exc).__name__))
+    except Exception:
+        write_job(batch, dict(status="failed", reason="worker_error"))
     finally:
         active.release()
 
@@ -104,27 +148,28 @@ def stage_source(root, downloads, row, media):
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or start < 0 or not 3000 <= end-start <= 12000:
         raise ValueError("invalid candidate")
     source = (root / row["local_path"]).resolve(strict=True)
-    if not source.is_relative_to(root / "data/inbox") or digest(source) != row["file_hash"]:
+    if not source.is_file() or not source.is_relative_to(root / "data/inbox") or digest(source) != row["file_hash"]:
         raise ValueError("source changed")
     handoff = root / ("data/review_mp4" if row.get("flags") else "data/team_mp4") / f"{vid}_{start:09d}_{end:09d}.mp4"
-    if handoff.is_symlink() or digest(handoff) != row["clip_hash"]:
+    if handoff.is_symlink() or not handoff.is_file() or digest(handoff) != row["clip_hash"]:
         raise ValueError("clip changed")
     target = downloads / f"{vid}.mp4"
     info = downloads / f"{vid}.info.json"
     receipt = downloads.parent / "automation" / f"source-{vid}.json"
     with cache_lock:
         if target.exists() or info.exists() or receipt.exists():
-            if not receipt.exists() and target.is_file() and info.is_file():
+            if not receipt.exists() and target.is_file() and info.is_file() and not target.is_symlink() and not info.is_symlink():
                 # The manual loader may already have cached exactly this source.
                 meta = json.loads(info.read_text("utf8"))
-                if (not target.is_symlink() and not info.is_symlink()
-                        and meta.get("video_id") == vid and digest(target) == row["file_hash"]
+                if (meta.get("video_id") == vid and digest(target) == row["file_hash"]
                         and meta.get("duration_s", 0) + .05 >= end/1000):
                     probed = media.probe(target)
                     if (probed["video_codec"] == "h264" and probed["audio_codec"]
                             and abs(probed["duration_s"] - meta["duration_s"]) <= .05):
                         return meta
                 raise ValueError("conflicting manual source")
+            if not receipt.is_file() or receipt.is_symlink() or not target.is_file() or target.is_symlink() or not info.is_file() or info.is_symlink():
+                raise ValueError("conflicting source cache")
             stamp = json.loads(receipt.read_text("utf8"))
             if stamp != dict(source=row["file_hash"], media=digest(target), info=digest(info)):
                 raise ValueError("conflicting source cache")

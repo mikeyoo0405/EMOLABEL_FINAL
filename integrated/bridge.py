@@ -33,7 +33,17 @@ async def local_only(request: Request, call_next):
         origin = request.headers.get("origin")
         if origin and origin != "http://" + request.headers.get("host", ""):
             return Response(status_code=403)
-    return await call_next(request)
+        fetch_site = request.headers.get("sec-fetch-site")
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            return Response(status_code=403)
+    response = await call_next(request)
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+    if request.url.path.startswith(("/automation", "/team/")):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 
 @app.get("/static/app.js")
@@ -41,6 +51,12 @@ def integrated_script():
     # The original module is byte-identical. Append a single input tool in its lexical scope.
     script = (auto.HERE/"static/app.js").read_bytes() + b"\n" + Path(__file__).with_name("automation.js").read_bytes()
     return Response(script, media_type="text/javascript", headers={"Cache-Control":"no-store"})
+
+
+@app.get("/integrated/automation.css")
+def integrated_style():
+    css = Path(__file__).with_name("automation.css").read_bytes()
+    return Response(css, media_type="text/css", headers={"Cache-Control":"no-store"})
 
 
 class Collection(BaseModel):
@@ -59,6 +75,37 @@ def start(body: Collection):
         raise HTTPException(409, "이미 자동 수집 중입니다.")
 
 
+def _safe_read_annotation(key: str):
+    try:
+        return original.store.read_annotation(key)
+    except (OSError, ValueError, original.store.StoreError):
+        return None
+
+
+def _compute_stats(batch: str, raw: dict, preloaded_annotations: dict | None = None):
+    import analytics
+    import team_link
+    events_dir = auto.JOBS / "review_events"
+    annotations = {} if preloaded_annotations is None else dict(preloaded_annotations)
+    review_events = {}
+    for source in raw.get("clips", []):
+        if not isinstance(source, dict):
+            continue
+        try:
+            key = original.store.make_clip_id(source["video_id"], source["start_ms"]/1000, source["end_ms"]/1000)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if key not in annotations:
+            annotations[key] = _safe_read_annotation(key)
+        review_events[key] = analytics.read_review_events(events_dir, key)
+    return analytics.compute_batch_stats(
+        batch, raw, annotations, review_events,
+        clip_id_fn=original.store.make_clip_id,
+        display_fn=team_link.display,
+        reasons_fn=team_link.public_reasons,
+    )
+
+
 @app.get("/automation/{batch}")
 def report(batch: str):
     try:
@@ -69,16 +116,36 @@ def report(batch: str):
     if job["status"] not in ("complete","failed") and not auto.active.locked():
         job.update(status="failed", reason="interrupted")
     import team_link
+    annotations = {}
     for clip, source in zip(job["clips"], raw.get("clips", [])):
         key = original.store.make_clip_id(clip["video_id"],clip["start_ms"]/1000,clip["end_ms"]/1000)
-        annotation = original.store.read_annotation(key)
+        clip["clip_id"] = key
+        annotation = _safe_read_annotation(key)
+        annotations[key] = annotation
         clip["saved"] = annotation is not None
-        if annotation:
-            clip["confirmed"] = annotation.get("labels", {}).get("emotion")
-        if source.get("team"):
+        if isinstance(annotation, dict):
+            clip["confirmed"] = (annotation.get("labels") or {}).get("emotion")
+        if isinstance(source.get("team"), dict):
             clip["models"] = team_link.display(source["team"])
-            clip["gender"] = (source["team"].get("gender") or {}).get("label","unknown")
+            gender_view = team_link.public_gender(source["team"])
+            clip["gender"] = gender_view["label"]
+            if gender_view["probs"] is not None:
+                clip["gender_probs"] = gender_view["probs"]
+            clip["review_reasons"] = team_link.public_reasons(source["team"])
+    if job.get("status") == "complete":
+        job["stats"] = _compute_stats(batch, raw, preloaded_annotations=annotations)
     return job
+
+
+@app.get("/automation/{batch}/stats")
+def batch_stats(batch: str):
+    try:
+        raw = auto.read_job(batch)
+    except (OSError, ValueError):
+        raise HTTPException(404, "수집 기록을 찾을 수 없습니다.")
+    if raw.get("status") != "complete":
+        raise HTTPException(409, "완료된 수집 작업만 통계를 조회할 수 있습니다.")
+    return _compute_stats(batch, raw)
 
 
 @app.post("/api/videos")
@@ -88,7 +155,7 @@ def load(req: original.schemas.LoadRequest):
             return original.load_video(req)
     try:
         _, batch, n = req.url.split(":")
-        if not n.isdecimal():
+        if not (n.isascii() and n.isdecimal()):
             raise ValueError("invalid index")
         clip = auto.read_job(batch)["clips"][int(n)]
         meta = auto.stage_source(auto.ROOT, original.config.DOWNLOADS_DIR, clip, original.media)
@@ -106,22 +173,53 @@ def models():
 
 @app.post("/team/manual/{clip_id}")
 def manual_models(clip_id: str):
+    import sys
+    import analytics
     import team_link
-    store = original.store
-    try:
-        if store.read_annotation(clip_id) is not None:
-            raise HTTPException(409, "이미 저장된 구간입니다.")
-        wav = store.clip_wav_path(clip_id)
-        pre = store.read_prelabels(clip_id)
-        if not pre or wav.resolve(strict=True) != wav:
-            raise ValueError
-        row = dict(manual=clip_id, speech=pre["asr"]["text"], wav_hash=auto.digest(wav))
-        team_link.classify([row], lambda n: None)
-        if auto.digest(wav) != row["wav_hash"] or store.read_annotation(clip_id) is not None:
-            raise ValueError
-        return team_link.display(row["team"])
-    except (ValueError, KeyError, OSError, RuntimeError, original.store.StoreError):
+    if not analytics._CLIP_ID_RE.fullmatch(clip_id):
         raise HTTPException(409, "감정 분석을 완료하지 못했습니다.")
+    store = original.store
+    if not auto.active.acquire(blocking=False):
+        raise HTTPException(409, "자동 수집·분류 작업이 진행 중입니다. 완료 후 다시 시도하세요.")
+    try:
+        if not team_link.CLASSIFY_LOCK.acquire(blocking=False):
+            raise HTTPException(409, "다른 감정 분석이 진행 중입니다. 잠시 후 다시 시도하세요.")
+        try:
+            if store.read_annotation(clip_id) is not None:
+                raise HTTPException(409, "이미 저장된 구간입니다.")
+            wav = store.clip_wav_path(clip_id)
+            pre = store.read_prelabels(clip_id)
+            if (not isinstance(pre, dict) or not isinstance(pre.get("asr"), dict)
+                    or not isinstance(pre["asr"].get("text"), str) or wav.resolve(strict=True) != wav):
+                raise ValueError
+            row = dict(manual=clip_id, speech=pre["asr"]["text"], wav_hash=auto.digest(wav))
+            team_link.classify([row], lambda n: None, _lock_held=True)
+            if auto.digest(wav) != row["wav_hash"] or store.read_annotation(clip_id) is not None:
+                raise ValueError
+            view = team_link.display(row["team"])
+            gender_view = team_link.public_gender({"gender": pre.get("gender")})
+            try:
+                analytics.record_review_event(
+                    auto.JOBS / "review_events",
+                    clip_id=clip_id,
+                    source="manual",
+                    batch_id=None,
+                    models=view,
+                    gender=gender_view,
+                )
+            except (OSError, ValueError) as exc:
+                print(f"manual_event warning ({clip_id}): {type(exc).__name__}", file=sys.stderr)
+            if gender_view["probs"] is not None:
+                return {**view, "gender_probs": gender_view["probs"]}
+            return view
+        except HTTPException:
+            raise
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError, original.store.StoreError):
+            raise HTTPException(409, "감정 분석을 완료하지 못했습니다.")
+        finally:
+            team_link.CLASSIFY_LOCK.release()
+    finally:
+        auto.active.release()
 
 
 @app.post("/automation/{batch}/review/{index}")
@@ -129,13 +227,17 @@ def review(batch: str, index: int):
     import team_link
     try:
         job = auto.read_job(batch)
-        if job["status"] != "complete" or index < 0:
+        clips = job.get("clips")
+        if job.get("status") != "complete" or index < 0 or not isinstance(clips, list):
             raise ValueError("invalid selection")
-        clip = job["clips"][index]
+        clip = clips[index]
         if not original.youtube.get_meta(clip["video_id"]):
             raise ValueError("missing source")
-        return team_link.review(original, clip)
-    except (OSError, ValueError, IndexError, KeyError, original.media.MediaError,
+        return team_link.review(
+            original, clip, auto.ROOT,
+            batch_id=batch, clip_index=index, events_dir=auto.JOBS / "review_events",
+        )
+    except (OSError, ValueError, TypeError, IndexError, KeyError, original.media.MediaError,
             original.youtube.YouTubeError, original.store.StoreError):
         raise HTTPException(409, "이미 저장됐거나 파일이 일치하지 않습니다. 원본과 저장 상태를 확인하세요.")
 

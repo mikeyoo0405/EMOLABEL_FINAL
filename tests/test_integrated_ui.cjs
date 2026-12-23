@@ -125,6 +125,39 @@ vm.runInNewContext(part('function updateRegionReadout()', 'function nudge(')+
   reply.clips[0].confirmed='neutral';
   await fields.button.onclick();
   assert.match(list.btn.textContent,/원분류 1위 두려움.*보류 .*4종 외.*저장 완료 neutral/);
+  // Missing transcript must preserve valid gender prediction and display Korean review reasons + single-modality reference.
+  saved=false;
+  const origApi = context.api;
+  context.api = async(url,opts)=>{
+    if(url!=='/automation/job/review/0')return origApi(url,opts);
+    return {
+      clip_id:'notext', gender:'female', emotion:null, transcript:'', disagreement:false,
+      review_reasons:['asr_failed','no_transcript'],
+      models:{
+        text:{status:'failed',label:null},
+        audio:{status:'ok',label:'happy'},
+        combined:{status:'abstained',label:null,reason:'missing_valid_scores',reference:{modality:'audio',label:'happy'}}
+      }
+    };
+  };
+  reply.clips=[{
+    video_id:'abcdefghijk',start_ms:1250,end_ms:5000,team_status:'review',
+    gender:'female',review_reasons:['asr_failed','no_transcript'],
+    models:{
+      text:{status:'failed',label:null},
+      audio:{status:'ok',label:'happy'},
+      combined:{status:'abstained',label:null,reason:'missing_valid_scores',reference:{modality:'audio',label:'happy'}}
+    }
+  }];
+  await fields.button.onclick();
+  assert.match(list.btn.textContent,/AI 확인 필요 \(음성 인식 실패, 대사 없음\)/);
+  assert.match(list.btn.textContent,/참고\(음성 단독\): 행복/);
+  radios.gender = null; radios.emotion = 'sad';
+  await list.btn.onclick();
+  assert.equal(radios.gender,'female');
+  assert.equal(radios.emotion,null);
+  assert.match(el.genderInfo.textContent,/검수 사유: 음성 인식 실패, 대사 없음/);
+  assert.match(badges[6].textContent,/보류 \(분석값 부족\) · 참고\(음성 단독\): 행복 · 검수 필요/);
   assert.equal(state.busy,false);
   console.log('Integrated UI handoff PASS');
 })().catch(e=>{console.error(e);process.exitCode=1});
