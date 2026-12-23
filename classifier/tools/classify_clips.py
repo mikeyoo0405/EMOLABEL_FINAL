@@ -116,7 +116,8 @@ def _has_signal(wav):
     return False
 
 
-def predict(path, clip_id, transcript="", check_only=False, *, auto_asr=True, runner=None):
+def predict(path, clip_id, transcript="", check_only=False, *, auto_asr=True, runner=None,
+            on_transcript=None):
     row = dict(clip_path=clip_id, status="error", gender=None, emotion=None,
                source=None, transcript_source=None, review_reasons=[], auto_accept=False,
                timings_s={})
@@ -175,6 +176,8 @@ def predict(path, clip_id, transcript="", check_only=False, *, auto_asr=True, ru
                     times["asr"] = round(perf_counter() - started, 6)
             if not transcript:
                 flags.append("no_transcript")
+            if callable(on_transcript):
+                on_transcript(transcript)
 
             started = perf_counter()
             try:
