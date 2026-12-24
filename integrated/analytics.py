@@ -342,6 +342,23 @@ def compute_batch_stats(
 
     unsaved_count = total - saved_count
     wall_elapsed_s = _finite_nonneg(raw_job.get("classify_elapsed_s"))
+    collect_elapsed_s = _finite_nonneg(raw_job.get("collect_elapsed_s"))
+    total_elapsed_s = _finite_nonneg(raw_job.get("total_elapsed_s"))
+    raw_stages = raw_job.get("stage_timings_s")
+    collect_stages_s = None
+    if isinstance(raw_stages, dict):
+        cleaned_stages = {}
+        for k, v in raw_stages.items():
+            if not isinstance(k, str):
+                continue
+            if k == "videos_analyzed" and type(v) is int and v >= 0:
+                cleaned_stages[k] = v
+            else:
+                num = _finite_nonneg(v)
+                if num is not None:
+                    cleaned_stages[k] = round(num, 3)
+        if cleaned_stages:
+            collect_stages_s = cleaned_stages
     sum_clip_total_s = round(math.fsum(stage_samples["total"]), 3) if stage_samples["total"] else None
     sorted_reasons = dict(sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
@@ -400,6 +417,9 @@ def compute_batch_stats(
             "sample_counts": {k: len(v) for k, v in stage_samples.items()},
             "sum_clip_total_s": sum_clip_total_s,
             "wall_elapsed_s": round(wall_elapsed_s, 3) if wall_elapsed_s is not None else None,
+            "collect_elapsed_s": round(collect_elapsed_s, 3) if collect_elapsed_s is not None else None,
+            "total_elapsed_s": round(total_elapsed_s, 3) if total_elapsed_s is not None else None,
+            "collect_stages_s": collect_stages_s,
         },
         "comparison": {
             "tracked_saved_count": tracked_saved,

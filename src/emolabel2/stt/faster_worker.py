@@ -98,6 +98,13 @@ def _decode(model, audio, **options):
     return {"segments": result, "language": info.language}
 
 
+def _cpu_threads() -> int:
+    raw = os.environ.get("EMOLABEL_STT_THREADS", "").strip()
+    if raw.isascii() and raw.isdigit():
+        return max(1, min(16, int(raw)))
+    return min(8, max(4, (os.cpu_count() or 4) // 2))
+
+
 def main(directory, device):
     diagnostics = os.environ.get("EMOLABEL_TURBO_DIAGNOSTICS") == "1"
     if diagnostics:
@@ -119,7 +126,7 @@ def main(directory, device):
     if compute not in supported:
         raise RuntimeError(f"{device} lacks {compute}")
     model = WhisperModel(directory, device=device, compute_type=compute,
-                         cpu_threads=4, num_workers=1, local_files_only=True)
+                         cpu_threads=_cpu_threads(), num_workers=1, local_files_only=True)
     actual = model.model.compute_type
     if device == "cpu" and (model.model.device != "cpu" or not actual.startswith("int8")):
         raise RuntimeError(f"Expected CPU INT8, received {model.model.device} {actual}")

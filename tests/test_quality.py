@@ -186,3 +186,25 @@ class LocalYuNetSmokeTests(unittest.TestCase):
             result=detect_faces(clip,Path(os.environ['EMOLABEL_YUNET_MODEL']))
             self.assertEqual(result['status'],'none')
             self.assertEqual(len(result['counts']),8)
+
+
+class ResidentFaceWorkerTests(unittest.TestCase):
+    def test_detect_faces_reuses_resident_process(self):
+        import io
+        from emolabel2 import quality
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.stdin = io.StringIO()
+        reply = 'FACE_RESULT {"ok": true, "result": {"status": "stable", "counts": [1,1,1]}}\n'
+        proc.stdout = io.StringIO(reply + reply)
+        with patch.object(quality, '_face_proc', None), \
+                patch.object(quality.subprocess, 'Popen', return_value=proc) as popen:
+            try:
+                r1 = quality.detect_faces(Path('a.mp4'), Path('m.onnx'))
+                r2 = quality.detect_faces(Path('b.mp4'), Path('m.onnx'))
+                popen.assert_called_once()
+                self.assertEqual(r1['status'], 'stable')
+                self.assertEqual(r2['status'], 'stable')
+                self.assertEqual(len(proc.stdin.getvalue().splitlines()), 2)
+            finally:
+                quality.stop_face_worker()

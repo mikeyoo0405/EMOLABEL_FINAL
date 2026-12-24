@@ -281,17 +281,25 @@ def _stop_process(proc):
 _MAX_WORKER_REPLY_BYTES = 256 * 1024
 
 
+def _classify_threads() -> str:
+    raw = os.environ.get("EMOLABEL_CLASSIFY_THREADS", "").strip()
+    if raw.isascii() and raw.isdigit():
+        return str(max(1, min(16, int(raw))))
+    return str(min(6, max(2, (os.cpu_count() or 4) // 2)))
+
+
 def _classify_unlocked(rows, progress, timeout=600):
     """One offline CPU worker per batch, bounded inactivity. Retain completed rows on failure."""
     if not rows:
         return
     progress(0)
     batch_deadline = time.monotonic() + max(timeout, min(7200, timeout * max(1, len(rows))))
+    threads = _classify_threads()
     with tempfile.TemporaryDirectory(dir=ROOT/"integrated/data") as tmp:
         directory = Path(tmp)
         (directory/"input").write_text(json.dumps(rows, allow_nan=False), encoding="utf8")
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="2",
-                   MKL_NUM_THREADS="2", OPENBLAS_NUM_THREADS="1", HF_HUB_OFFLINE="1",
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS=threads,
+                   MKL_NUM_THREADS=threads, OPENBLAS_NUM_THREADS="1", HF_HUB_OFFLINE="1",
                    TRANSFORMERS_OFFLINE="1", PYTHON_DOTENV_DISABLED="1")
         for key in ("PYTHONPATH","YOUTUBE_API_KEY","HF_TOKEN","EMOLABEL_HF_TOKEN"):
             env.pop(key, None)

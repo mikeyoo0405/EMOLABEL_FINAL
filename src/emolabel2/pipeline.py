@@ -73,10 +73,12 @@ def run_automatic_pipeline(
             dialogue = recover_dialogue(connection, project_root, video_id, vad_analysis_id,
                                         stt_analysis_id, run_id)
             selected.extend(dialogue)
+        from emolabel2.analytics.runtime import Stage, StageTimer
         from emolabel2.quality import assess_video
         # Advisory analysis in the existing background pipeline, outside DB writes.
         try:
-            assess_video(connection, project_root, video_id)
+            with StageTimer(connection, run_id, Stage.CLIP_SELECTION, algorithm_version="quality-rules-v2"):
+                assess_video(connection, project_root, video_id)
         except Exception as exc:
             with connection:
                 connection.execute('CREATE TABLE IF NOT EXISTS quality_failures(run_id TEXT, error_type TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)')
@@ -88,7 +90,6 @@ def run_automatic_pipeline(
             review_ids=set(dialogue)
             if os.environ.get("EMOLABEL_CLIP_SCREEN")=="1":
                 from emolabel2.screening import screen, split_turns
-                from emolabel2.analytics.runtime import Stage, StageTimer
                 with StageTimer(connection,run_id,Stage.CLIP_SELECTION,algorithm_version="speaker-promo-v1"):
                     reports=screen(connection,project_root,video_id,run_id,selected)
                     extra=split_turns(connection,project_root,video_id,run_id,stt_analysis_id,reports)
@@ -96,8 +97,9 @@ def run_automatic_pipeline(
                         reports.update(screen(connection,project_root,video_id,run_id,extra))
                         selected.extend(extra)
                 review_ids.update(cid for cid,report in reports.items() if report["flags"])
-            files = deliver(connection, project_root, video_id, selected, failed=failed,
-                            review_ids=review_ids)
+            with StageTimer(connection, run_id, Stage.CLIP_SELECTION, algorithm_version="handoff-deliver-v1"):
+                files = deliver(connection, project_root, video_id, selected, failed=failed,
+                                review_ids=review_ids)
             if failed:
                 # Do not present a broken MP4 as a playable result in this batch.
                 with connection:

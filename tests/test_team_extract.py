@@ -230,3 +230,14 @@ class TeamTests(unittest.TestCase):
         subprocess.run(cmd + ["-f", "lavfi", "-i", "sine=frequency=440", "-t", "4",
                               "-c:v", "mpeg4", "-c:a", "aac", str(good)], check=True)
         handoff.verify(good, 4000)
+
+    def test_stt_thread_bounds_and_override(self):
+        with patch.dict(os.environ, {"EMOLABEL_STT_THREADS": "6"}):
+            self.assertEqual(faster._stt_threads(), 6)
+            self.assertEqual(faster_worker._cpu_threads(), 6)
+        with patch.dict(os.environ, {"EMOLABEL_STT_THREADS": "999"}):
+            self.assertEqual(faster._stt_threads(), 16)
+            self.assertEqual(faster_worker._cpu_threads(), 16)
+        with patch.dict(os.environ, {"EMOLABEL_STT_THREADS": "0"}):
+            self.assertEqual(faster._stt_threads(), 1)
+            self.assertEqual(faster_worker._cpu_threads(), 1)
