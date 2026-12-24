@@ -248,6 +248,7 @@ def split_turns(db,root,vid,run,stt,reports):
     ranges=[tuple(r) for r in db.execute("""SELECT start_ms,end_ms FROM stt_segments
         WHERE stt_analysis_id=?""",(stt,))]
     children=set()
+    parent_children={}
     for cid,info in reports.items():
         av=info['av']
         if av.get('voice')!='multiple' or info['advert'] or info['llm']=='promo':
@@ -267,6 +268,7 @@ def split_turns(db,root,vid,run,stt,reports):
                 ffmpeg=None,ffprobe=None,words=words)
             if child:
                 children.add(child)
+                parent_children.setdefault(cid,set()).add(child)
             else:
                 with db:
                     db.execute("""CREATE TABLE IF NOT EXISTS turn_split_failures(
@@ -276,7 +278,14 @@ def split_turns(db,root,vid,run,stt,reports):
         return []
     selected=select_candidates(db,run_id=run,stt_analysis_id=stt,preserve_transcript=True,
                                recovered_ids=children)
+    selected_set=set(selected)
+    superseded=[parent for parent,kids in parent_children.items() if kids & selected_set]
     with db:
         db.executemany("""UPDATE clip_selection_decisions SET reason='speaker_split'
             WHERE run_id=? AND candidate_id=? AND decision_status='selected'""",[(run,cid) for cid in selected])
+        if superseded:
+            db.executemany("""UPDATE clip_selection_decisions
+                SET decision_status='deferred', reason='replaced_by_speaker_split'
+                WHERE run_id=? AND candidate_id=? AND decision_status='selected'""",
+                [(run,cid) for cid in superseded])
     return selected

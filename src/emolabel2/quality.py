@@ -88,26 +88,30 @@ def face_summary(counts):
 
 
 _face_proc = None
-_face_guard = threading.Lock()
+_face_guard = threading.RLock()
 
 
 @atexit.register
 def stop_face_worker():
     global _face_proc
-    proc, _face_proc = _face_proc, None
-    if proc is not None:
-        if proc.poll() is None:
-            proc.kill()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        for stream in (proc.stdin, proc.stdout):
-            if stream is not None:
+    with _face_guard:
+        proc, _face_proc = _face_proc, None
+        if proc is not None:
+            if proc.poll() is None:
                 try:
-                    stream.close()
+                    proc.kill()
                 except OSError:
                     pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
 
 def face_worker(clip, model, *, _detector_cache=None):
@@ -118,13 +122,16 @@ def face_worker(clip, model, *, _detector_cache=None):
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         if total <= 0:
             raise ValueError('frame_count_unavailable')
-        model_str = str(model)
-        detector = _detector_cache.get(model_str) if _detector_cache is not None else None
+        model_path = Path(model)
+        model_str = str(model_path)
+        st = model_path.stat()
+        cache_key = (model_str, st.st_size, st.st_mtime_ns)
+        detector = _detector_cache.get(cache_key) if _detector_cache is not None else None
         if detector is None:
             detector = cv2.FaceDetectorYN_create(model_str, '', (320,320), .7)
             if _detector_cache is not None:
                 _detector_cache.clear()
-                _detector_cache[model_str] = detector
+                _detector_cache[cache_key] = detector
         counts = []
         for index in sorted({round(i*(total-1)/7) for i in range(8)}):
             cap.set(cv2.CAP_PROP_POS_FRAMES,index)
@@ -154,6 +161,10 @@ def _serve_face_worker():
         print('FACE_RESULT ' + json.dumps(reply, allow_nan=False), flush=True)
 
 
+class _FaceClipError(RuntimeError):
+    pass
+
+
 def detect_faces(clip, model):
     global _face_proc
     with _face_guard:
@@ -175,12 +186,13 @@ def detect_faces(clip, model):
                     payload = json.loads(line[12:])
                     if payload.get('ok'):
                         return payload['result']
-                    raise RuntimeError(payload.get('error', 'face_worker_failed'))
+                    raise _FaceClipError(payload.get('error', 'face_worker_failed'))
             stop_face_worker()
             raise RuntimeError('face_worker_exited')
+        except _FaceClipError:
+            raise
         except BaseException:
-            if proc.poll() is not None:
-                stop_face_worker()
+            stop_face_worker()
             raise
         finally:
             timer.cancel()

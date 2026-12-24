@@ -208,3 +208,17 @@ class ResidentFaceWorkerTests(unittest.TestCase):
                 self.assertEqual(len(proc.stdin.getvalue().splitlines()), 2)
             finally:
                 quality.stop_face_worker()
+
+    def test_detect_faces_stops_worker_on_malformed_reply(self):
+        import io
+        from emolabel2 import quality
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.stdin = io.StringIO()
+        proc.stdout = io.StringIO('FACE_RESULT {corrupt-json\n')
+        with patch.object(quality, '_face_proc', None), \
+                patch.object(quality.subprocess, 'Popen', return_value=proc):
+            with self.assertRaises(ValueError):
+                quality.detect_faces(Path('a.mp4'), Path('m.onnx'))
+            self.assertIsNone(quality._face_proc)
+            proc.kill.assert_called_once()

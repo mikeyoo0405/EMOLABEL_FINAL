@@ -14,6 +14,99 @@ from emolabel2.vad.pipeline import run_vad_pipeline
 from emolabel2.vad.segments import ShortSpeechPaddingConfig
 
 
+def _resolve_overlapping_selected(
+    connection: sqlite3.Connection,
+    run_id: str,
+    selected: list[str],
+    reports: dict | None = None,
+) -> list[str]:
+    """Drop superseded parents and prevent overlapping clips from being delivered together."""
+    unique = list(dict.fromkeys(selected))
+    if not unique:
+        return []
+    placeholders = ",".join("?" for _ in unique)
+    decision_rows = connection.execute(
+        f"""SELECT candidate_id, decision_status, coalesce(score, 0.0)
+            FROM clip_selection_decisions
+            WHERE run_id=? AND candidate_id IN ({placeholders})
+            ORDER BY rowid ASC""",
+        (run_id, *unique),
+    ).fetchall()
+    latest_status: dict[str, str] = {}
+    scores: dict[str, float] = {}
+    for cid, status, score in decision_rows:
+        latest_status[cid] = status
+        scores[cid] = float(score)
+    review_rows = connection.execute(
+        f"""SELECT candidate_id, review_status FROM reviews
+            WHERE candidate_id IN ({placeholders})
+            ORDER BY rowid ASC""",
+        tuple(unique),
+    ).fetchall()
+    latest_review = {cid: status for cid, status in review_rows}
+    edited_ids = {
+        row[0] for row in connection.execute(
+            f"SELECT DISTINCT candidate_id FROM candidate_transcript_edits WHERE candidate_id IN ({placeholders})",
+            tuple(unique),
+        ).fetchall()
+    }
+    # Match handoff.deliver() / collect.py: never let already rejected/deferred reviews block valid overlaps.
+    active = [
+        cid for cid in unique
+        if latest_status.get(cid, "selected") == "selected"
+        and latest_review.get(cid) not in ("rejected", "deferred")
+    ]
+    if len(active) <= 1:
+        return active
+    active_placeholders = ",".join("?" for _ in active)
+    intervals = {
+        row[0]: (int(row[1]), int(row[2]))
+        for row in connection.execute(
+            f"SELECT candidate_id, start_ms, end_ms FROM candidates WHERE candidate_id IN ({active_placeholders})",
+            tuple(active),
+        ).fetchall()
+    }
+    measured = [cid for cid in active if cid in intervals]
+    if len(measured) <= 1:
+        return active
+
+    def _is_container(cid: str) -> bool:
+        a, b = intervals[cid]
+        return any(
+            other != cid and a <= intervals[other][0] and intervals[other][1] <= b
+            and (intervals[other][1] - intervals[other][0]) < (b - a)
+            for other in measured
+        )
+
+    def _rank(cid: str):
+        # Protect accepted / human-edited clips first, then prefer non-container sub-intervals over containers.
+        protected = latest_review.get(cid) == "accepted" or cid in edited_ids
+        has_report = bool(reports) and cid in reports
+        flags = len(reports[cid].get("flags") or ()) if has_report else (1 if reports else 0)
+        a, b = intervals[cid]
+        return (int(not protected), int(_is_container(cid)), flags, -scores.get(cid, 0.0), b - a, a, cid)
+
+    kept_intervals: list[tuple[int, int]] = []
+    kept_set: set[str] = set()
+    for cid in sorted(measured, key=_rank):
+        a, b = intervals[cid]
+        if any(max(a, x) < min(b, y) for x, y in kept_intervals):
+            continue
+        kept_intervals.append((a, b))
+        kept_set.add(cid)
+
+    dropped = [cid for cid in measured if cid not in kept_set]
+    if dropped:
+        with connection:
+            connection.executemany(
+                """UPDATE clip_selection_decisions
+                   SET decision_status='deferred', reason='overlap_superseded'
+                   WHERE run_id=? AND candidate_id=? AND decision_status='selected'""",
+                [(run_id, cid) for cid in dropped],
+            )
+    return [cid for cid in active if cid in kept_set or cid not in intervals]
+
+
 def run_automatic_pipeline(
     connection: sqlite3.Connection,
     project_root: Path,
@@ -88,6 +181,7 @@ def run_automatic_pipeline(
             failed = {}
             import os
             review_ids=set(dialogue)
+            reports={}
             if os.environ.get("EMOLABEL_CLIP_SCREEN")=="1":
                 from emolabel2.screening import screen, split_turns
                 with StageTimer(connection,run_id,Stage.CLIP_SELECTION,algorithm_version="speaker-promo-v1"):
@@ -97,6 +191,7 @@ def run_automatic_pipeline(
                         reports.update(screen(connection,project_root,video_id,run_id,extra))
                         selected.extend(extra)
                 review_ids.update(cid for cid,report in reports.items() if report["flags"])
+            selected = _resolve_overlapping_selected(connection, run_id, selected, reports)
             with StageTimer(connection, run_id, Stage.CLIP_SELECTION, algorithm_version="handoff-deliver-v1"):
                 files = deliver(connection, project_root, video_id, selected, failed=failed,
                                 review_ids=review_ids)
