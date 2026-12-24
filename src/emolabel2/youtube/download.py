@@ -48,11 +48,15 @@ def _download_format() -> str:
     if not raw and os.environ.get("EMOLABEL_PERF_PROFILE", "").strip().lower() == "fast":
         raw = "720"
     if raw.isascii() and raw.isdigit():
-        height = int(raw)
-        if 240 <= height <= 2160:
+        short_side = int(raw)
+        if 240 <= short_side <= 2160:
+            # Cap the shortest side so vertical 9:16 Shorts stay 720x1280 instead of dropping to 360x640.
             return (
-                f"bv*[height<={height}][vcodec^=avc1]+ba[acodec^=mp4a]/"
-                f"bv*[height<={height}]+ba/b[height<={height}]/b"
+                f"bv*[aspect_ratio>=1][height<={short_side}][vcodec^=avc1]+ba[acodec^=mp4a]/"
+                f"bv*[aspect_ratio<1][width<={short_side}][vcodec^=avc1]+ba[acodec^=mp4a]/"
+                f"bv*[aspect_ratio>=1][height<={short_side}]+ba/"
+                f"bv*[aspect_ratio<1][width<={short_side}]+ba/"
+                f"bv*[height<={short_side}]+ba/b[height<={short_side}]/b"
             )
     return "bv*+ba/b"
 

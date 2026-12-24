@@ -184,8 +184,10 @@ class YouTubeDownloadTests(unittest.TestCase):
             self.assertEqual(_download_format(), "bv*+ba/b")
         with patch.dict(os.environ, {"EMOLABEL_PERF_PROFILE": "fast"}, clear=False):
             os.environ.pop("EMOLABEL_YT_MAX_HEIGHT", None)
-            self.assertIn("height<=720", _download_format())
-            self.assertIn("avc1", _download_format())
+            fmt = _download_format()
+            self.assertIn("height<=720", fmt)
+            self.assertIn("width<=720", fmt)
+            self.assertIn("avc1", fmt)
         with patch.dict(os.environ, {"EMOLABEL_YT_MAX_HEIGHT": "480"}, clear=False):
             self.assertIn("height<=480", _download_format())
         with patch.dict(os.environ, {"EMOLABEL_YT_MAX_HEIGHT": "99999"}, clear=False):

@@ -121,6 +121,63 @@ class ScreenIntegrationTests(unittest.TestCase):
         self.assertEqual([tuple(r) for r in self.db.execute("""SELECT start_ms,end_ms FROM candidates
                 WHERE candidate_id!='c1' ORDER BY start_ms""")],[(0,4000),(4000,8000)])
         self.assertEqual(self.path.read_bytes(),b'synthetic')
+        parent_decision=self.db.execute("""SELECT decision_status,reason FROM clip_selection_decisions
+                WHERE run_id='r1' AND candidate_id='c1'""").fetchone()
+        self.assertEqual(tuple(parent_decision),('deferred','replaced_by_speaker_split'))
+        from emolabel2.pipeline import _resolve_overlapping_selected
+        final_selected=_resolve_overlapping_selected(self.db,'r1',['c1',*children])
+        self.assertEqual(set(final_selected),set(children))
+        self.assertNotIn('c1',final_selected)
+
+    def test_overlap_guard_drops_container_and_keeps_sub_intervals(self):
+        from emolabel2.domain import CandidateRecord
+        from emolabel2.storage import insert_candidate
+        from emolabel2.pipeline import _resolve_overlapping_selected
+        with self.db:
+            self.db.execute("UPDATE candidates SET start_ms=0,end_ms=8000 WHERE candidate_id='c1'")
+        for cid,a,b in [('child1',0,4000),('child2',4000,8000)]:
+            p=self.root/f'data/candidates/{cid}.mp4'
+            p.write_bytes(cid.encode())
+            insert_candidate(self.db,CandidateRecord(cid,'v1',a,b),clip_path=f'data/candidates/{cid}.mp4',file_hash=sha256_file(p))
+            with self.db:
+                self.db.execute("""INSERT INTO clip_selection_decisions(run_id,candidate_id,decision_status,
+                    score,reason,transcript,created_at) VALUES ('r1',?,'selected',0.9,'pass','대사','now')""",(cid,))
+        kept=_resolve_overlapping_selected(self.db,'r1',['c1','child1','child2'])
+        self.assertEqual(kept,['child1','child2'])
+        self.assertEqual(tuple(self.db.execute("""SELECT decision_status,reason FROM clip_selection_decisions
+                WHERE run_id='r1' AND candidate_id='c1'""").fetchone()),('deferred','overlap_superseded'))
+
+    def test_overlap_guard_respects_reviews_and_prefers_sub_intervals_over_clean_container(self):
+        from emolabel2.domain import CandidateRecord
+        from emolabel2.storage import insert_candidate
+        from emolabel2.pipeline import _resolve_overlapping_selected
+        with self.db:
+            self.db.execute("UPDATE candidates SET start_ms=0,end_ms=8000 WHERE candidate_id='c1'")
+        for cid,a,b in [('child1',0,4000),('child2',4000,8000)]:
+            p=self.root/f'data/candidates/{cid}.mp4'
+            p.write_bytes(cid.encode())
+            insert_candidate(self.db,CandidateRecord(cid,'v1',a,b),clip_path=f'data/candidates/{cid}.mp4',file_hash=sha256_file(p))
+            with self.db:
+                self.db.execute("""INSERT INTO clip_selection_decisions(run_id,candidate_id,decision_status,
+                    score,reason,transcript,created_at) VALUES ('r1',?,'selected',0.9,'pass','대사','now')""",(cid,))
+        # Even if container has 0 flags and children have a flag, sub-intervals win over container.
+        reports={'c1':{'flags':[]},'child1':{'flags':['배경음 확인']},'child2':{'flags':['배경음 확인']}}
+        kept=_resolve_overlapping_selected(self.db,'r1',['c1','child1','child2'],reports)
+        self.assertEqual(kept,['child1','child2'])
+
+        # Reset decisions: if c1 is already accepted, protect c1 over new overlapping children.
+        with self.db:
+            self.db.execute("UPDATE clip_selection_decisions SET decision_status='selected', reason='pass' WHERE run_id='r1'")
+            self.db.execute("INSERT INTO reviews VALUES ('c1','accepted','happy',1.0,'now','')")
+        kept_accepted=_resolve_overlapping_selected(self.db,'r1',['c1','child1','child2'],reports)
+        self.assertEqual(kept_accepted,['c1'])
+
+        # If c1 is rejected, it must not block valid overlapping children.
+        with self.db:
+            self.db.execute("UPDATE clip_selection_decisions SET decision_status='selected', reason='pass' WHERE run_id='r1'")
+            self.db.execute("UPDATE reviews SET review_status='rejected', gold_emotion=NULL, reject_reason='noise' WHERE candidate_id='c1'")
+        kept_after_reject=_resolve_overlapping_selected(self.db,'r1',['c1','child1','child2'],reports)
+        self.assertEqual(kept_after_reject,['child1','child2'])
 
     def test_worker_failure_review_and_preserve(self):
         with (patch.dict(os.environ,EMOLABEL_PROMO_LLM='0'),
