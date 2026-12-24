@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
@@ -65,6 +66,8 @@ def public(job):
 
 def run(request):
     batch = request["batch"]
+    run_started = time.perf_counter()
+    final = None
     try:
         env = dict(os.environ, PYTHONPATH=str(ROOT/"src"), PYTHONUNBUFFERED="1",
                    EMOLABEL_SER_ENABLED="0", EMOLABEL_CLIP_SCREEN="1", CUDA_VISIBLE_DEVICES="", HF_HUB_OFFLINE="1")
@@ -81,7 +84,6 @@ def run(request):
         try:
             proc.stdin.write(json.dumps(request, allow_nan=False))
             proc.stdin.close()
-            final = None
             for line in proc.stdout:
                 try:
                     event = json.loads(line)
@@ -110,13 +112,21 @@ def run(request):
                         stream.close()
                     except OSError:
                         pass
+        final.setdefault("collect_elapsed_s", round(time.perf_counter() - run_started, 6))
         if final["status"] == "complete" and final.get("clips"):
             import team_link
-            team_link.enrich(final, lambda n: write_job(batch, dict(
-                status="classifying", n=n, total=len(final["clips"]))))
+            total_clips = len(final["clips"])
+            def _checkpoint(n):
+                write_job(batch, dict(final, status="classifying", n=n, total=total_clips))
+            team_link.enrich(final, _checkpoint)
+        final["total_elapsed_s"] = round(time.perf_counter() - run_started, 6)
         write_job(batch, final)
     except Exception:
-        write_job(batch, dict(status="failed", reason="worker_error"))
+        failed_payload = dict(status="failed", reason="worker_error",
+                              total_elapsed_s=round(time.perf_counter() - run_started, 6))
+        if isinstance(final, dict) and final.get("clips"):
+            failed_payload["clips"] = final["clips"]
+        write_job(batch, failed_payload)
     finally:
         active.release()
 

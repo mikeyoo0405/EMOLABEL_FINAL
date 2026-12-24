@@ -52,12 +52,20 @@ def close():
         _process = _key = None
 
 
+def _stt_threads() -> int:
+    raw = os.environ.get("EMOLABEL_STT_THREADS", "").strip()
+    if raw.isascii() and raw.isdigit():
+        return max(1, min(16, int(raw)))
+    return min(8, max(4, (os.cpu_count() or 4) // 2))
+
+
 def _request(root, fingerprint, device, source):
     global _process, _key
     key = root, fingerprint, device
     if _key != key or _process.poll() is not None:
         close()
-        env = dict(os.environ, HF_HUB_OFFLINE="1", OMP_NUM_THREADS="4")
+        threads = str(_stt_threads())
+        env = dict(os.environ, HF_HUB_OFFLINE="1", OMP_NUM_THREADS=threads, EMOLABEL_STT_THREADS=threads)
         if device == "cuda":
             # Scope existing pip CUDA libraries to the CT2 child, including after restarts.
             bases = [*sorted((root / ".venv-extract/lib").glob("python*/site-packages/nvidia")),

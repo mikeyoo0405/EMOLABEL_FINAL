@@ -329,6 +329,35 @@ class AnalyticsTests(unittest.TestCase):
         self.assertEqual(stats["comparison"]["tracked_saved_count"], 0)
         self.assertEqual(stats["comparison"]["untracked_saved_count"], 1)
 
+    def test_performance_includes_collect_and_stage_timings(self):
+        batch = "integrated-" + "3" * 24
+        raw = {
+            "clips": [],
+            "collect_elapsed_s": 12.3456,
+            "classify_elapsed_s": 4.5,
+            "total_elapsed_s": 16.85,
+            "stage_timings_s": {
+                "download_s": 3.1, "stt_s": 5.2, "videos_analyzed": 2,
+            },
+        }
+        stats = analytics.compute_batch_stats(
+            batch, raw, {}, {},
+            clip_id_fn=_clip_id, display_fn=link.display, reasons_fn=link.public_reasons,
+        )
+        perf = stats["performance"]
+        self.assertEqual(perf["collect_elapsed_s"], 12.346)
+        self.assertEqual(perf["wall_elapsed_s"], 4.5)
+        self.assertEqual(perf["total_elapsed_s"], 16.85)
+        self.assertEqual(perf["collect_stages_s"], {"download_s": 3.1, "stt_s": 5.2, "videos_analyzed": 2})
+
+        legacy = analytics.compute_batch_stats(
+            batch, {"clips": []}, {}, {},
+            clip_id_fn=_clip_id, display_fn=link.display, reasons_fn=link.public_reasons,
+        )
+        self.assertIsNone(legacy["performance"]["collect_elapsed_s"])
+        self.assertIsNone(legacy["performance"]["total_elapsed_s"])
+        self.assertIsNone(legacy["performance"]["collect_stages_s"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,11 +1,13 @@
 """Advisory quality metadata. Never changes reviews, labels, media or exports."""
 import argparse
+import atexit
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 
 from emolabel2.paths import resolve_inside_project
@@ -85,7 +87,30 @@ def face_summary(counts):
             'multiple_frames':sum(n>1 for n in counts),'speaker_verified':False}
 
 
-def face_worker(clip, model):
+_face_proc = None
+_face_guard = threading.Lock()
+
+
+@atexit.register
+def stop_face_worker():
+    global _face_proc
+    proc, _face_proc = _face_proc, None
+    if proc is not None:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
+def face_worker(clip, model, *, _detector_cache=None):
     import cv2
     cv2.setNumThreads(1)
     cap = cv2.VideoCapture(str(clip))
@@ -93,7 +118,13 @@ def face_worker(clip, model):
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         if total <= 0:
             raise ValueError('frame_count_unavailable')
-        detector = cv2.FaceDetectorYN_create(str(model), '', (320,320), .7)
+        model_str = str(model)
+        detector = _detector_cache.get(model_str) if _detector_cache is not None else None
+        if detector is None:
+            detector = cv2.FaceDetectorYN_create(model_str, '', (320,320), .7)
+            if _detector_cache is not None:
+                _detector_cache.clear()
+                _detector_cache[model_str] = detector
         counts = []
         for index in sorted({round(i*(total-1)/7) for i in range(8)}):
             cap.set(cv2.CAP_PROP_POS_FRAMES,index)
@@ -112,10 +143,47 @@ def face_worker(clip, model):
         cap.release()
 
 
+def _serve_face_worker():
+    cache = {}
+    for line in sys.stdin:
+        try:
+            req = json.loads(line)
+            reply = {'ok': True, 'result': face_worker(Path(req['clip']), Path(req['model']), _detector_cache=cache)}
+        except Exception as exc:
+            reply = {'ok': False, 'error': type(exc).__name__ + ': ' + str(exc)[:200]}
+        print('FACE_RESULT ' + json.dumps(reply, allow_nan=False), flush=True)
+
+
 def detect_faces(clip, model):
-    result = subprocess.run([sys.executable,'-m','emolabel2.quality','--face-worker',str(clip),'--model',str(model)],
-                            capture_output=True,text=True,check=True,timeout=30)
-    return json.loads(result.stdout)
+    global _face_proc
+    with _face_guard:
+        if _face_proc is None or _face_proc.poll() is not None:
+            stop_face_worker()
+            _face_proc = subprocess.Popen(
+                [sys.executable, '-B', '-m', 'emolabel2.quality', '--face-serve'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8',
+            )
+        proc = _face_proc
+        timer = threading.Timer(30, proc.kill)
+        timer.daemon = True
+        timer.start()
+        try:
+            proc.stdin.write(json.dumps({'clip': str(clip), 'model': str(model)}) + '\n')
+            proc.stdin.flush()
+            for line in proc.stdout:
+                if line.startswith('FACE_RESULT '):
+                    payload = json.loads(line[12:])
+                    if payload.get('ok'):
+                        return payload['result']
+                    raise RuntimeError(payload.get('error', 'face_worker_failed'))
+            stop_face_worker()
+            raise RuntimeError('face_worker_exited')
+        except BaseException:
+            if proc.poll() is not None:
+                stop_face_worker()
+            raise
+        finally:
+            timer.cancel()
 
 
 def assess_video(db, root, video_id, *, detector=detect_faces, retry_failed=False):
@@ -196,8 +264,12 @@ def assess_video(db, root, video_id, *, detector=detect_faces, retry_failed=Fals
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--face-worker');parser.add_argument('--model')
+    parser.add_argument('--face-serve',action='store_true')
     parser.add_argument('--video-id');parser.add_argument('--database',default='data/emolabel2.sqlite3')
     args=parser.parse_args()
+    if args.face_serve:
+        _serve_face_worker()
+        return
     if args.face_worker:
         print(json.dumps(face_worker(Path(args.face_worker),Path(args.model))))
         return

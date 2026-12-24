@@ -43,6 +43,20 @@ def _record(connection: sqlite3.Connection, video_id: str, attempt: int, status:
         )
 
 
+def _download_format() -> str:
+    raw = os.environ.get("EMOLABEL_YT_MAX_HEIGHT", "").strip()
+    if not raw and os.environ.get("EMOLABEL_PERF_PROFILE", "").strip().lower() == "fast":
+        raw = "720"
+    if raw.isascii() and raw.isdigit():
+        height = int(raw)
+        if 240 <= height <= 2160:
+            return (
+                f"bv*[height<={height}][vcodec^=avc1]+ba[acodec^=mp4a]/"
+                f"bv*[height<={height}]+ba/b[height<={height}]/b"
+            )
+    return "bv*+ba/b"
+
+
 def _version(python_executable: str, runner: Callable = subprocess.run) -> str:
     result = runner(
         [python_executable, "-m", "yt_dlp", "--version"], capture_output=True,
@@ -169,7 +183,7 @@ def download_registered_urls(
             python_executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
             "--socket-timeout", "30", "--retries", "2", "--fragment-retries", "2",
             "--restrict-filenames", "--merge-output-format", "mp4",
-            "--remux-video", "mp4", "-f", "bv*+ba/b", "--no-overwrites",
+            "--remux-video", "mp4", "-f", _download_format(), "--no-overwrites",
             "-o", str(attempt_dir / "download.%(ext)s"), row["canonical_url"],
         ]
         if os.getenv("EMOLABEL_CLIP_SCREEN") == "1":

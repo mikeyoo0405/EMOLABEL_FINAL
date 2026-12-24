@@ -2,7 +2,7 @@
 from pathlib import Path
 from statistics import mean,median
 from functools import lru_cache
-import json,sys,subprocess,math
+import json,os,sys,subprocess,math
 
 ROOT=Path(__file__).resolve().parents[2]
 
@@ -495,9 +495,16 @@ def speaker_support(info):
             and info.get('vision') in ('motion_support','multi_unresolved','sync_unclear'))
 
 
+def _torch_threads():
+    raw = os.environ.get('EMOLABEL_AV_THREADS', '').strip()
+    if raw.isascii() and raw.isdigit():
+        return max(1, min(8, int(raw)))
+    return min(4, max(2, (os.cpu_count() or 4) // 4))
+
+
 def voice(audio,spans,stats):
     import torch
-    torch.set_num_threads(2)
+    torch.set_num_threads(_torch_threads())
     if (ROOT/'models/pyannote/config.yaml').is_file():
         out=diarizer()({'waveform':torch.from_numpy(audio.copy())[None],'sample_rate':16000})
         diar=getattr(out,'speaker_diarization',out)

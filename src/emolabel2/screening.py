@@ -79,6 +79,13 @@ def stop():
         p.stdout.close()
 
 
+def _av_threads() -> str:
+    raw = os.environ.get("EMOLABEL_AV_THREADS", "").strip()
+    if raw.isascii() and raw.isdigit():
+        return str(max(1, min(8, int(raw))))
+    return str(min(4, max(2, (os.cpu_count() or 4) // 4)))
+
+
 def inspect_clip(clip,spans):
     global _worker
     root=Path(__file__).resolve().parents[2]
@@ -86,9 +93,11 @@ def inspect_clip(clip,spans):
     with _guard:
         if not _worker or _worker.poll() is not None:
             stop()
+            threads=_av_threads()
             env=dict(os.environ,CUDA_VISIBLE_DEVICES='',HF_HUB_OFFLINE='1',
                      TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',
-                     OMP_NUM_THREADS='2',OPENBLAS_NUM_THREADS='1',HF_HOME=str(root/'data/work/av-cache'))
+                     OMP_NUM_THREADS=threads,EMOLABEL_AV_THREADS=threads,
+                     OPENBLAS_NUM_THREADS='1',HF_HOME=str(root/'data/work/av-cache'))
             for key in ('HF_TOKEN','EMOLABEL_HF_TOKEN','YOUTUBE_API_KEY'):
                 env.pop(key,None)
             _worker=subprocess.Popen([str(python) if python.is_file() else sys.executable,

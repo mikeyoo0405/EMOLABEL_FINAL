@@ -310,6 +310,14 @@ assert test.e.call_count == 2
             self.assertEqual(automation.read_job(batch)["status"], "complete")
             self.assertEqual([p.name for p in (self.root/"jobs").iterdir()], [batch + ".json"])
 
+    def test_classify_threads_bounds_and_override(self):
+        with patch.dict(os.environ, {"EMOLABEL_CLASSIFY_THREADS": "6"}):
+            self.assertEqual(link._classify_threads(), "6")
+        with patch.dict(os.environ, {"EMOLABEL_CLASSIFY_THREADS": "99"}):
+            self.assertEqual(link._classify_threads(), "16")
+        with patch.dict(os.environ, {"EMOLABEL_CLASSIFY_THREADS": "0"}):
+            self.assertEqual(link._classify_threads(), "1")
+
 
 if __name__ == "__main__":
     unittest.main()

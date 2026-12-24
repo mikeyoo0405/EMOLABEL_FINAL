@@ -174,6 +174,23 @@ class YouTubeDownloadTests(unittest.TestCase):
             "missing",
         )
 
+    def test_download_format_respects_profile_and_height_override(self):
+        import os
+        from unittest.mock import patch
+        from emolabel2.youtube.download import _download_format
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EMOLABEL_YT_MAX_HEIGHT", None)
+            os.environ.pop("EMOLABEL_PERF_PROFILE", None)
+            self.assertEqual(_download_format(), "bv*+ba/b")
+        with patch.dict(os.environ, {"EMOLABEL_PERF_PROFILE": "fast"}, clear=False):
+            os.environ.pop("EMOLABEL_YT_MAX_HEIGHT", None)
+            self.assertIn("height<=720", _download_format())
+            self.assertIn("avc1", _download_format())
+        with patch.dict(os.environ, {"EMOLABEL_YT_MAX_HEIGHT": "480"}, clear=False):
+            self.assertIn("height<=480", _download_format())
+        with patch.dict(os.environ, {"EMOLABEL_YT_MAX_HEIGHT": "99999"}, clear=False):
+            self.assertEqual(_download_format(), "bv*+ba/b")
+
 
 if __name__ == "__main__":
     unittest.main()

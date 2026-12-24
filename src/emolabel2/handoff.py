@@ -16,13 +16,13 @@ def verify(path, duration_ms):
     if not 3000 <= duration_ms <= 12000:
         raise ValueError("invalid candidate interval")
     result = subprocess.run([
-        "ffprobe", "-v", "error", "-count_frames", "-show_entries",
-        "stream=codec_type,nb_read_frames,start_time,duration", "-of", "json", str(path)
+        "ffprobe", "-v", "error", "-count_packets", "-show_entries",
+        "stream=codec_type,nb_read_packets,start_time,duration", "-of", "json", str(path)
     ], capture_output=True, check=True, timeout=45)
     streams = json.loads(result.stdout)["streams"]
     for kind in ("video", "audio"):
         stream = next((s for s in streams if s["codec_type"] == kind), None)
-        if not stream or int(stream.get("nb_read_frames", 0)) < 1:
+        if not stream or int(stream.get("nb_read_packets", 0)) < 1:
             raise ValueError(f"missing or empty {kind} stream")
         if not math.isclose(float(stream["duration"]), duration_ms / 1000, abs_tol=.15):
             raise ValueError(f"{kind} duration mismatch")

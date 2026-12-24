@@ -1,10 +1,12 @@
 """Runs only in the 2.0 environment. Never import the annotation application here."""
 from contextlib import closing
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sys
+import time
 
 from emolabel2.paths import resolve_inside_project
 from emolabel2.storage import initialize_schema, open_database
@@ -84,7 +86,57 @@ def reviewable(db, batch, root, source_hash):
     return accepted
 
 
+def _stage_timings(db, batch, downloads, processed, collect_elapsed_s):
+    """Aggregate non-sensitive per-stage durations for this batch."""
+    stages = {
+        "download_s": 0.0,
+        "vad_s": 0.0,
+        "scene_detection_s": 0.0,
+        "stt_s": 0.0,
+        "clip_extraction_s": 0.0,
+        "quality_s": 0.0,
+        "screening_s": 0.0,
+        "handoff_s": 0.0,
+        "other_s": 0.0,
+    }
+    for item in downloads:
+        val = item.get("elapsed_s")
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
+            stages["download_s"] += float(val)
+    rows = db.execute("""
+        SELECT e.stage, coalesce(e.algorithm_version, ''), coalesce(sum(e.elapsed_s), 0.0)
+        FROM stage_events e JOIN batch_items b ON b.run_id = e.run_id
+        WHERE b.batch_id = ? AND e.elapsed_s IS NOT NULL
+        GROUP BY e.stage, coalesce(e.algorithm_version, '')""", (batch,)).fetchall()
+    for stage, algo, total in rows:
+        if not isinstance(total, (int, float)) or not math.isfinite(total) or total < 0:
+            continue
+        val = float(total)
+        if stage == "vad":
+            stages["vad_s"] += val
+        elif stage == "scene_detection":
+            stages["scene_detection_s"] += val
+        elif stage == "stt":
+            stages["stt_s"] += val
+        elif stage == "clip_selection":
+            if algo == "quality-rules-v2":
+                stages["quality_s"] += val
+            elif algo == "speaker-promo-v1":
+                stages["screening_s"] += val
+            elif algo == "handoff-deliver-v1":
+                stages["handoff_s"] += val
+            else:
+                stages["clip_extraction_s"] += val
+        else:
+            stages["other_s"] += val
+    result = {k: round(v, 3) for k, v in stages.items()}
+    result["collect_elapsed_s"] = round(max(0.0, float(collect_elapsed_s)), 3)
+    result["videos_analyzed"] = sum(1 for item in processed if item.get("status") == "completed")
+    return result
+
+
 def collect(request, progress):
+    started = time.perf_counter()
     batch = request["batch"]
     if not re.fullmatch("integrated-[0-9a-f]{24}", batch):
         raise ValueError("invalid_batch")
@@ -132,12 +184,16 @@ def collect(request, progress):
             clip["speech"] = texts.get(clip["candidate_id"]) or ""
         downloads = result["downloads"]["items"]
         processed = result["batch"]["items"]
+        collect_elapsed_s = time.perf_counter() - started
+        stage_timings = _stage_timings(db, batch, downloads, processed, collect_elapsed_s)
         return dict(status="complete", clips=clips,
                     target=result.get("target_count",0), shortfall_reason=result.get("shortfall_reason",""),
                     promo_skipped=len(result.get("channel_discovery",{}).get("promo_excluded",[])),
                     downloaded=sum(i["status"] == "completed" for i in downloads)-result.get("hash_duplicates",0),
                     reused=sum(i["status"] == "skipped_existing" for i in downloads)+result.get("hash_duplicates",0),
-                    failed=sum(i["status"] == "failed" for i in downloads + processed))
+                    failed=sum(i["status"] == "failed" for i in downloads + processed),
+                    collect_elapsed_s=round(collect_elapsed_s, 6),
+                    stage_timings_s=stage_timings)
 
 
 def main():
