@@ -221,6 +221,25 @@ def _clean_utf8(value) -> str:
     return value.encode("utf-8", "replace").decode("utf-8")
 
 
+def _classify_single_row(row, runner, predict):
+    try:
+        if "manual" in row:
+            return manual_result(row, runner)
+        path = handoff(ROOT, row)
+        raw_speech = row.get("speech")
+        provided = raw_speech if isinstance(raw_speech, str) else ""
+        captured = {}
+        result = predict(
+            path, path.name, provided, auto_asr=True, runner=runner,
+            on_transcript=lambda text: captured.__setitem__("speech", text),
+        )
+        result["speech"] = _clean_utf8(captured.get("speech", provided.strip()))
+        result["analyzed_at"] = time.time_ns()
+        return result
+    except Exception as exc:
+        return {"status": "error", "review_reasons": [type(exc).__name__]}
+
+
 def worker(directory):
     sys.path.insert(0, str(ROOT/"classifier"))
     settings(ROOT/"classifier/data/local-emotion.env")
@@ -228,25 +247,32 @@ def worker(directory):
     rows = json.loads((directory/"input").read_text(encoding="utf8"))
     with EmotionWorkers() as runner:
         for i, row in enumerate(rows):
-            try:
-                if "manual" in row:
-                    result = manual_result(row, runner)
-                else:
-                    path = handoff(ROOT, row)
-                    raw_speech = row.get("speech")
-                    provided = raw_speech if isinstance(raw_speech, str) else ""
-                    captured = {}
-                    result = predict(
-                        path, path.name, provided, auto_asr=True, runner=runner,
-                        on_transcript=lambda text: captured.__setitem__("speech", text),
-                    )
-                    result["speech"] = _clean_utf8(captured.get("speech", provided.strip()))
-                    result["analyzed_at"] = time.time_ns()
-            except Exception as exc:
-                result = {"status":"error", "review_reasons":[type(exc).__name__]}
+            result = _classify_single_row(row, runner, predict)
             tmp = directory/"writing"
             tmp.write_text(json.dumps(result, allow_nan=False), encoding="utf8")
             tmp.replace(directory/str(i))
+
+
+def worker_stream(directory):
+    """Persistent streaming worker: loads EmotionWorkers once and serves req_<seq>.json -> res_<seq>.json."""
+    sys.path.insert(0, str(ROOT/"classifier"))
+    settings(ROOT/"classifier/data/local-emotion.env")
+    from tools.classify_clips import predict, EmotionWorkers
+    seq = 0
+    with EmotionWorkers() as runner:
+        while True:
+            req = directory / f"req_{seq}.json"
+            if req.is_file():
+                row = json.loads(req.read_text(encoding="utf8"))
+                result = _classify_single_row(row, runner, predict)
+                tmp = directory / f".res_{seq}.tmp"
+                tmp.write_text(json.dumps(result, allow_nan=False), encoding="utf8")
+                tmp.replace(directory / f"res_{seq}.json")
+                seq += 1
+                continue
+            if (directory / "req_eof").is_file():
+                break
+            time.sleep(0.05)
 
 
 def _stop_process(proc):
@@ -337,6 +363,182 @@ def classify(rows, progress, timeout=600, *, _lock_held=False):
         return
     with CLASSIFY_LOCK:
         _classify_unlocked(rows, progress, timeout=timeout)
+
+
+def _start_stream_worker(directory: Path):
+    threads = _classify_threads()
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS=threads,
+               MKL_NUM_THREADS=threads, OPENBLAS_NUM_THREADS="1", HF_HUB_OFFLINE="1",
+               TRANSFORMERS_OFFLINE="1", PYTHON_DOTENV_DISABLED="1")
+    for key in ("PYTHONPATH", "YOUTUBE_API_KEY", "HF_TOKEN", "EMOLABEL_HF_TOKEN"):
+        env.pop(key, None)
+    return subprocess.Popen(
+        [sys.executable, "-B", str(Path(__file__).resolve()), "--stream", str(directory)],
+        cwd=ROOT / "classifier", env=env, start_new_session=True,
+    )
+
+
+def _worker_alive(handle) -> bool:
+    if handle is None:
+        return False
+    if hasattr(handle, "poll"):
+        return handle.poll() is None
+    if hasattr(handle, "is_alive"):
+        return handle.is_alive()
+    return False
+
+
+def _stop_worker_handle(handle) -> None:
+    if handle is None:
+        return
+    if hasattr(handle, "poll"):
+        _stop_process(handle)
+    elif hasattr(handle, "join"):
+        handle.join(timeout=5)
+
+
+class StreamingClassifier:
+    """Lazy-started persistent classifier that processes clips as they arrive via file IPC."""
+
+    def __init__(self, *, timeout: float = 600, on_result=None, base_dir: Path | None = None, _lock_held: bool = False):
+        self.timeout = float(timeout)
+        self.on_result = on_result
+        self._base_dir = base_dir if base_dir is not None else (ROOT / "integrated/data")
+        self._lock_held = _lock_held
+        self._acquired = False
+        self._tmp: tempfile.TemporaryDirectory | None = None
+        self._dir: Path | None = None
+        self._proc = None
+        self._rows: list[dict] = []
+        self._completed = 0
+        self._error: Exception | None = None
+        self._eof = False
+        self._cond = threading.Condition()
+        self._reader: threading.Thread | None = None
+        self._started_at: float | None = None
+        self.elapsed_s: float = 0.0
+
+    def __enter__(self):
+        return self
+
+    def _ensure_started(self):
+        if self._dir is not None:
+            return
+        if not self._lock_held and not self._acquired:
+            CLASSIFY_LOCK.acquire()
+            self._acquired = True
+        self._started_at = time.perf_counter()
+        self._base_dir.mkdir(parents=True, exist_ok=True)
+        self._tmp = tempfile.TemporaryDirectory(dir=self._base_dir)
+        self._dir = Path(self._tmp.name)
+        self._proc = _start_stream_worker(self._dir)
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def submit(self, row: dict) -> int:
+        with self._cond:
+            if self._eof:
+                raise RuntimeError("StreamingClassifier already finished")
+            self._ensure_started()
+            seq = len(self._rows)
+            self._rows.append(row)
+            assert self._dir is not None
+            tmp = self._dir / f".req_{seq}.tmp"
+            tmp.write_text(json.dumps(row, allow_nan=False), encoding="utf8")
+            tmp.replace(self._dir / f"req_{seq}.json")
+            self._cond.notify_all()
+            return seq
+
+    def _read_loop(self):
+        seq = 0
+        try:
+            while True:
+                with self._cond:
+                    while seq >= len(self._rows) and not self._eof:
+                        self._cond.wait(timeout=0.25)
+                    if seq >= len(self._rows) and self._eof:
+                        return
+                    row = self._rows[seq]
+                    directory = self._dir
+                assert directory is not None
+                res_file = directory / f"res_{seq}.json"
+                deadline = time.monotonic() + self.timeout
+                while not res_file.is_file():
+                    if not _worker_alive(self._proc):
+                        if res_file.is_file():
+                            break
+                        raise RuntimeError("classifier stopped")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("classifier timeout")
+                    time.sleep(0.05)
+                if res_file.stat().st_size > _MAX_WORKER_REPLY_BYTES:
+                    raise ValueError("oversized classifier reply")
+                result = json.loads(res_file.read_text(encoding="utf8"))
+                row["team"] = result
+                row["team_status"] = result.get("status", "error")
+                with self._cond:
+                    self._completed = seq + 1
+                    self._cond.notify_all()
+                if self.on_result is not None:
+                    self.on_result(seq, row)
+                seq += 1
+        except Exception as exc:
+            with self._cond:
+                self._error = exc
+                self._cond.notify_all()
+
+    def finish(self, on_progress=None):
+        with self._cond:
+            self._eof = True
+            if self._dir is not None:
+                eof_tmp = self._dir / ".req_eof.tmp"
+                eof_tmp.write_text("eof", encoding="utf8")
+                eof_tmp.replace(self._dir / "req_eof")
+            self._cond.notify_all()
+            total = len(self._rows)
+        if self._reader is not None:
+            last_reported = -1
+            while self._reader.is_alive():
+                with self._cond:
+                    done = self._completed
+                if on_progress is not None and done != last_reported:
+                    on_progress(done)
+                    last_reported = done
+                self._reader.join(timeout=0.1)
+            if on_progress is not None and self._completed != last_reported:
+                on_progress(self._completed)
+        if self._started_at is not None:
+            self.elapsed_s = round(time.perf_counter() - self._started_at, 6)
+        for row in self._rows:
+            row.setdefault("team", {"status": "error", "review_reasons": ["worker_failed"]})
+            row["team_status"] = row["team"]["status"]
+        if self._error is not None:
+            raise self._error
+        return total
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            with self._cond:
+                self._eof = True
+                if self._dir is not None:
+                    try:
+                        (self._dir / "req_eof").write_text("eof", encoding="utf8")
+                    except OSError:
+                        pass
+                self._cond.notify_all()
+            if self._reader is not None and self._reader.is_alive():
+                self._reader.join(timeout=2)
+            _stop_worker_handle(self._proc)
+            self._proc = None
+            if self._tmp is not None:
+                self._tmp.cleanup()
+                self._tmp = None
+                self._dir = None
+        finally:
+            if self._acquired:
+                CLASSIFY_LOCK.release()
+                self._acquired = False
+        return False
 
 
 def enrich(job, progress):
@@ -502,4 +704,7 @@ def review(original, row, root=ROOT, *, batch_id=None, clip_index=None, events_d
 
 
 if __name__ == "__main__":
-    worker(Path(sys.argv[1]))
+    if len(sys.argv) >= 3 and sys.argv[1] == "--stream":
+        worker_stream(Path(sys.argv[2]))
+    else:
+        worker(Path(sys.argv[1]))
