@@ -1,0 +1,34 @@
+const fs0=require('node:fs');
+process.chdir(__dirname);
+const template=fs0.readFileSync('test_automation_ui_unit.cjs','utf8').split('// 3. CLICK-PATH')[0];
+const lab0=fs0.readFileSync('../integrated/static/app.js','utf8');
+const save0=lab0.slice(lab0.indexOf('async function saveAnnotation()'),lab0.indexOf('async function discardClip()'));
+eval(template.replace('vm.runInNewContext(src, ctx);','vm.runInNewContext(save0+"\\n"+src, ctx);') + `
+  for(const k of ['saveBtn','valence','arousal','actor','notes','annotatorId','transcript'])el[k]={value:'4'};
+  let fail=true,posts=0;
+  const prev=ctx.api;
+  ctx.api=async(u,...args)=>{
+    if(!u.endsWith('/annotation'))return prev(u,...args);
+    posts++; if(fail)throw Error("failed");
+    return {};
+  };
+  ctx.refreshClipList=()=>new Promise(r=>setTimeout(r,50));
+  await ctx.saveAnnotation();
+  assert.equal(state.clipId,clipsFixture[1].clip_id);
+  assert.equal(list.children.length,2);
+  assert.deepEqual(reviewCalls,[1]);
+  fail=false;
+  const first=ctx.saveAnnotation();
+  await ctx.saveAnnotation();
+  await new Promise(r=>setTimeout(r,15));
+  assert.equal(state.busy,true);
+  assert.deepEqual(reviewCalls,[1]);
+  await first;
+  assert.equal(posts,2);
+  assert.deepEqual(reviewCalls,[1,2]);
+  assert.equal(state.clipId,clipsFixture[2].clip_id);
+  await ctx.saveAnnotation();
+  assert.equal(state.clipId,null);
+  assert.deepEqual(reviewCalls,[1,2]);
+  console.log("PASS failed save, delayed refresh, double click, auto next, last clip");
+})().catch(e=>{console.error(e);process.exitCode=1;})`);
