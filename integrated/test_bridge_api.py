@@ -165,6 +165,63 @@ class BridgeApiSandboxTests(unittest.TestCase):
         self.assertIn("// original lab app.js", js.text)
         self.assertIn("REASON_LABELS", js.text)
 
+    def test_discard_and_reload(self):
+        import automation
+        batch = "integrated-" + "a" * 24
+        clip_bytes = b"verified-mp4"
+        clip_file = self.root / "data/team_mp4/abcdefghijk_000001000_000004000.mp4"
+        clip_file.write_bytes(clip_bytes)
+        clip_hash = hashlib.sha256(clip_bytes).hexdigest()
+        probs = {"happy": 0.7, "angry": 0.05, "sad": 0.05, "neutral": 0.15, "other": 0.05}
+
+        automation.write_job(batch, {
+            "status": "complete",
+            "downloaded": 1,
+            "reused": 0,
+            "failed": 0,
+            "classify_elapsed_s": 4.2,
+            "clips": [{
+                "video_id": "abcdefghijk",
+                "title": "샘플",
+                "start_ms": 1000,
+                "end_ms": 4000,
+                "clip_hash": clip_hash,
+                "speech": "안녕",
+                "flags": [],
+                "team_status": "review",
+                "team": {
+                    "status": "review",
+                    "speech": "안녕",
+                    "analyzed_at": 777,
+                    "emotion": "happy",
+                    "gender": {"label": "female", "probs": {"female": 0.91, "male": 0.06, "child": 0.03}},
+                    "text": {"status": "ok", "label": "sad", "probabilities": {"happy": 0.2, "angry": 0.05, "sad": 0.6, "neutral": 0.1, "other": 0.05}},
+                    "audio": {"status": "ok", "label": "happy", "probabilities": probs},
+                    "combined": {"status": "ok", "label": "happy", "probabilities": {"happy": 0.45, "angry": 0.05, "sad": 0.325, "neutral": 0.125, "other": 0.05}},
+                    "review_reasons": ["model_disagreement", "asr_failed:PrivateError", "/secret/path"],
+                    "transcript_source": "provided",
+                    "timings_s": {"total": 2.0, "decode": 0.2, "gender": 0.6, "emotion": 1.2},
+                },
+            }],
+        })
+
+
+        base = f"/automation/{batch}"
+        key = "abcdefghijk_0001000_0004000"
+        url = f"{base}/discard/0/{key}"
+        self.assertEqual(self.client.post(base+"/review/0").status_code,200)
+        self.annotations[key] = {"labels":{"emotion":"sad"}}
+        self.assertEqual(self.client.post(url).status_code,409)
+        self.annotations.clear()
+        self.assertEqual(self.client.post(url+"0").status_code,409)
+        for _ in range(2):
+            self.assertEqual(self.client.post(url).status_code,200)
+        self.assertEqual(clip_file.read_bytes(),clip_bytes)
+        self.assertEqual((self.jobs_dir/"discarded"/batch/key/"clip.mp4").read_bytes(),clip_bytes)
+        self.assertTrue(self.client.get(base).json()["clips"][0]["discarded"])
+        self.assertEqual(self.client.get(base+"/stats").json()["basic"]["unsaved_count"],0)
+        self.assertEqual(self.client.post(base+"/review/0").status_code,409)
+
     def test_report_stats_and_review_contract_parity(self):
         import automation
         batch = "integrated-" + "a" * 24

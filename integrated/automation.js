@@ -68,8 +68,8 @@
 
   const setup = {text:'확인 중', audio:'확인 중'};
   let displayed = null, currentButton = null, currentClipIndex = null;
-  let currentJob = null, activeFilter = 'all', showExtras = false, autoAdvance = false;
-  let lastDetail = null, autoAdvanceTimer = null, statsSeq = 0, pollAttempts = 0;
+  let currentJob = null, activeFilter = 'all', showExtras = false, autoAdvance = true;
+  let lastDetail = null, activeSave = null, statsSeq = 0, pollAttempts = 0;
 
   const PROB_CATEGORIES = [
     ['happy', '기쁨'], ['angry', '분노'], ['sad', '슬픔'], ['neutral', '중립'], ['other', '기타(Other)'],
@@ -101,10 +101,7 @@
   const fmtSec = v => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) + '초' : '측정 불가');
 
   function cancelAutoAdvance() {
-    if (autoAdvanceTimer != null) {
-      clearTimeout(autoAdvanceTimer);
-      autoAdvanceTimer = null;
-    }
+    if (activeSave) activeSave.cancelled = true;
   }
 
   function validProbs(probs) {
@@ -255,6 +252,7 @@
     .finally(() => { if (!state.clipId && !displayed) clearAnalysis(); });
 
   function matchesFilter(clip, filterKey) {
+    if (clip.discarded) return false;
     if (filterKey === 'all') return true;
     if (filterKey === 'unsaved') return !clip.saved;
     if (filterKey === 'saved') return !!clip.saved;
@@ -354,7 +352,7 @@
       syncAuxiliaryVisibility();
       return;
     }
-    const clips = currentJob.clips;
+    const clips = currentJob.clips.filter(c => !c.discarded);
     const total = clips.length;
     const saved = clips.filter(c => c.saved).length;
     const pct = total > 0 ? (saved / total * 100).toFixed(1) + '%' : '측정 불가';
@@ -392,13 +390,8 @@
   function findNextUnsavedIndex(afterIndex) {
     if (!currentJob || !Array.isArray(currentJob.clips) || !currentJob.clips.length) return -1;
     const entries = getFilteredEntries();
-    const pool = entries.length ? entries : currentJob.clips.map((clip, origIdx) => ({clip, origIdx}));
-    const startPos = afterIndex == null ? -1 : pool.findIndex(e => e.origIdx === afterIndex);
-    for (let offset = 1; offset <= pool.length; offset++) {
-      const candidate = pool[(startPos + offset) % pool.length];
-      if (!candidate.clip.saved) return candidate.origIdx;
-    }
-    return -1;
+    const remaining = entries.filter(e => !e.clip.saved);
+    return (remaining.find(e => afterIndex == null || e.origIdx > afterIndex) || remaining[0])?.origIdx ?? -1;
   }
 
   function findButtonByOrigIndex(origIdx) {
@@ -417,7 +410,7 @@
       renderCandidateList();
     }
     const clip = currentJob.clips[origIdx];
-    openCandidate(jobBatch, origIdx, clip, findButtonByOrigIndex(origIdx));
+    return openCandidate(jobBatch, origIdx, clip, findButtonByOrigIndex(origIdx));
   }
 
   filterBar.onclick = e => {
@@ -425,6 +418,7 @@
     if (!target) return;
     const fBtn = target.closest?.('[data-filter]');
     if (fBtn) {
+      cancelAutoAdvance();
       activeFilter = fBtn.getAttribute('data-filter') || 'all';
       renderFilterBar();
       renderCandidateList();
@@ -436,6 +430,10 @@
     const navBtn = target.closest?.('[data-nav]');
     if (navBtn) {
       const mode = navBtn.getAttribute('data-nav');
+      if (activeSave) {
+        if (mode !== 'prev') activeSave.requested = true;
+        return;
+      }
       const entries = getFilteredEntries();
       if (mode === 'next-unsaved') {
         const idx = findNextUnsavedIndex(currentClipIndex);
@@ -483,7 +481,71 @@
 
   // Extend the manual flow without changing the lab's files or save handler.
   const labReset = resetLabelPanel, labPrelabel = prelabel;
+  let reviewing = null;
+  if (typeof discardClip === 'function') {
+    const manualDiscard = discardClip;
+    discardClip = async function() {
+      if (activeSave || loading || state.busy || !state.clipId) return;
+      const ref = reviewing;
+      if (!ref || ref.key !== state.clipId) return manualDiscard();
+      const {id, n, key} = ref;
+      if (id !== batch || currentJob?.clips[n]?.clip_id !== key) {
+        setStatus(el.extractStatus, '현재 작업에서 구간을 다시 열어주세요.', 'error');
+        return;
+      }
+      state.busy = true;
+      el.discardBtn.disabled = true;
+      cancelAutoAdvance();
+      try {
+        const result = await api('/automation/' + encodeURIComponent(id) + '/discard/' + n +
+          '/' + encodeURIComponent(key), {method:'POST',body:'{}'});
+        if (!result.discarded || result.clip_id !== key) throw Error('폐기 상태를 확인하세요.');
+        if (batch !== id || state.clipId !== key) return;
+        currentJob.clips.forEach(c => { if (c.clip_id === key) c.discarded = true; });
+        state.ws?.pause?.();
+        resetLabelPanel();
+        renderFilterBar();
+        renderCandidateList();
+        refreshStatsOnly(id);
+        setStatus(progress, '구간 폐기 완료', 'ok');
+        try { await refreshClipList(); }
+        catch { setStatus(el.extractStatus, '폐기 완료 · 구간 목록 새로고침 실패', 'error'); }
+      } catch (err) {
+        setStatus(el.extractStatus, err.message, 'error');
+        return;
+      } finally {
+        state.busy = false;
+        el.discardBtn.disabled = false;
+      }
+      if (id !== batch || state.clipId) return;
+      const next = findNextUnsavedIndex(n);
+      if (next >= 0) return openByOrigIndex(next);
+      setStatus(progress, '폐기 완료 · 현재 필터에 미검수 후보가 없습니다.', 'ok');
+    };
+  }
+  // init awaits /api/config before binding the save button. Wait for the
+  // original handler's finally block, including its asynchronous list refresh.
+  if (typeof saveAnnotation === 'function') {
+    const labSave = saveAnnotation;
+    saveAnnotation = async function(...args) {
+      if (activeSave || state.busy || loading || !state.clipId) return;
+      const save = {batch, index: currentClipIndex, key: state.clipId};
+      activeSave = save;
+      try {
+        await labSave.apply(this, args);
+      } finally {
+        activeSave = null;
+      }
+      if (!save.saved || save.cancelled || !(autoAdvance || save.requested) ||
+          batch !== save.batch || currentClipIndex !== save.index || state.clipId ||
+          !currentJob?.clips[save.index]?.saved) return;
+      const next = findNextUnsavedIndex(save.index);
+      if (next >= 0) return openByOrigIndex(next);
+      setStatus(progress, '현재 필터에 미검수 후보가 없습니다.', 'ok');
+    };
+  }
   resetLabelPanel = function() {
+    reviewing = null;
     const savedClipId = state.clipId;
     const saved = displayed && displayed === savedClipId &&
       el.saveStatus.textContent === savedClipId + ' 저장 완료';
@@ -503,17 +565,7 @@
       renderFilterBar();
       renderCandidateList();
       refreshStatsOnly(currentJob.batch || batch);
-      if (autoAdvance) {
-        const nextIdx = findNextUnsavedIndex(savedIndex);
-        const expectedBatch = currentJob.batch || batch;
-        cancelAutoAdvance();
-        if (nextIdx >= 0) {
-          autoAdvanceTimer = setTimeout(() => {
-            autoAdvanceTimer = null;
-            if (batch === expectedBatch) openByOrigIndex(nextIdx);
-          }, 0);
-        }
-      }
+      if (activeSave?.key === savedClipId) activeSave.saved = true;
     }
   };
   prelabel = async function(key) {
@@ -591,6 +643,7 @@
       state.pendingOverwrite = false;
       el.extractBtn.textContent = EXTRACT_TEXT;
       state.clipId = result.clip_id;
+      reviewing = {id, n, key: result.clip_id};
       openLabelPanel(result.clip_id);
       showAnalysis(result.models, result.gender, result.gender_probs, result.review_reasons);
       currentClipIndex = n;
@@ -617,7 +670,7 @@
   }
 
   async function openCandidate(id, n, clip, button) {
-    if (loading || state.busy || !state.config || id !== batch) return;
+    if (clip.discarded || loading || state.busy || !state.config || id !== batch) return;
     if (state.clipId && !confirm('저장하지 않은 현재 입력을 닫고 다른 구간을 여시겠습니까?')) return;
     cancelAutoAdvance();
     loading = true;
@@ -764,7 +817,7 @@
   }
 
   run.onclick = async () => {
-    if (!input.value.trim() || run.disabled || loading) return;
+    if (!input.value.trim() || run.disabled || loading || activeSave || state.busy) return;
     if (kind.value === 'channel' && (!count.reportValidity() || !count.value)) return;
     run.disabled = true;
     try {

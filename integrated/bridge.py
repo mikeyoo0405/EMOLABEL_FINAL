@@ -82,12 +82,64 @@ def _safe_read_annotation(key: str):
         return None
 
 
+import threading
+_review_write = threading.Lock()
+
+
+if hasattr(original, "save_annotation"):
+    @app.post("/api/clips/{clip_id}/annotation")
+    def save_guarded(clip_id: str, req: original.schemas.AnnotationIn):
+        with _review_write:
+            return original.save_annotation(clip_id, req)
+
+
+def _discard_path(batch, key):
+    import analytics
+    auto.job_file(batch)
+    if not analytics._CLIP_ID_RE.fullmatch(key):
+        raise ValueError("invalid clip")
+    return auto.JOBS / "discarded" / batch / key
+
+
+def _key(row):
+    return original.store.make_clip_id(row["video_id"], row["start_ms"]/1000, row["end_ms"]/1000)
+
+
+@app.post("/automation/{batch}/discard/{index}/{key}")
+def discard(batch: str, index: int, key: str):
+    import team_link
+    try:
+        job = auto.read_job(batch)
+        if job["status"] != "complete" or index < 0 or _key(job["clips"][index]) != key:
+            raise ValueError
+        dest = _discard_path(batch, key)
+        store = original.store
+        with _review_write, team_link.LOCK:
+            folder = store.clip_dir(key)
+            if dest.resolve() != dest or folder.resolve() != folder:
+                raise ValueError
+            if store.read_annotation(key) is not None or os.path.lexists(folder/"annotation.json"):
+                raise ValueError
+            if not dest.exists():
+                meta = (store.read_prelabels(key) or {}).get("team_meta") or {}
+                if meta.get("batch_id") not in (None, batch):
+                    raise ValueError
+                if auto.digest(store.clip_video_path(key)) != job["clips"][index]["clip_hash"]:
+                    raise ValueError
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                folder.rename(dest)
+        return {"discarded": True, "clip_id": key}
+    except (ValueError, TypeError, KeyError, IndexError, OSError, original.store.StoreError):
+        raise HTTPException(409, "저장 상태 또는 파일이 변경되어 폐기하지 않았습니다.")
+
+
 def _compute_stats(batch: str, raw: dict, preloaded_annotations: dict | None = None):
     import analytics
     import team_link
     events_dir = auto.JOBS / "review_events"
     annotations = {} if preloaded_annotations is None else dict(preloaded_annotations)
     review_events = {}
+    active = []
     for source in raw.get("clips", []):
         if not isinstance(source, dict):
             continue
@@ -95,11 +147,14 @@ def _compute_stats(batch: str, raw: dict, preloaded_annotations: dict | None = N
             key = original.store.make_clip_id(source["video_id"], source["start_ms"]/1000, source["end_ms"]/1000)
         except (KeyError, TypeError, ValueError):
             continue
+        if _discard_path(batch, key).is_dir():
+            continue
+        active.append(source)
         if key not in annotations:
             annotations[key] = _safe_read_annotation(key)
         review_events[key] = analytics.read_review_events(events_dir, key)
     return analytics.compute_batch_stats(
-        batch, raw, annotations, review_events,
+        batch, {**raw, "clips": active}, annotations, review_events,
         clip_id_fn=original.store.make_clip_id,
         display_fn=team_link.display,
         reasons_fn=team_link.public_reasons,
@@ -120,6 +175,7 @@ def report(batch: str):
     for clip, source in zip(job["clips"], raw.get("clips", [])):
         key = original.store.make_clip_id(clip["video_id"],clip["start_ms"]/1000,clip["end_ms"]/1000)
         clip["clip_id"] = key
+        clip["discarded"] = _discard_path(batch, key).is_dir()
         annotation = _safe_read_annotation(key)
         annotations[key] = annotation
         clip["saved"] = annotation is not None
@@ -231,12 +287,15 @@ def review(batch: str, index: int):
         if job.get("status") != "complete" or index < 0 or not isinstance(clips, list):
             raise ValueError("invalid selection")
         clip = clips[index]
-        if not original.youtube.get_meta(clip["video_id"]):
-            raise ValueError("missing source")
-        return team_link.review(
-            original, clip, auto.ROOT,
-            batch_id=batch, clip_index=index, events_dir=auto.JOBS / "review_events",
-        )
+        with _review_write:
+            if _discard_path(batch, _key(clip)).is_dir():
+                raise ValueError("discarded")
+            if not original.youtube.get_meta(clip["video_id"]):
+                raise ValueError("missing source")
+            return team_link.review(
+                original, clip, auto.ROOT,
+                batch_id=batch, clip_index=index, events_dir=auto.JOBS / "review_events",
+            )
     except (OSError, ValueError, TypeError, IndexError, KeyError, original.media.MediaError,
             original.youtube.YouTubeError, original.store.StoreError):
         raise HTTPException(409, "이미 저장됐거나 파일이 일치하지 않습니다. 원본과 저장 상태를 확인하세요.")
