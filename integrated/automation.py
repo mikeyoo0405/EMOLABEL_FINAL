@@ -64,11 +64,16 @@ def public(job):
     return data
 
 
+def _clip_key(row: dict) -> tuple:
+    return (row.get("video_id"), row.get("start_ms"), row.get("end_ms"), row.get("clip_hash"))
+
+
 def run(request):
     batch = request["batch"]
     run_started = time.perf_counter()
     final = None
     try:
+        import team_link
         env = dict(os.environ, PYTHONPATH=str(ROOT/"src"), PYTHONUNBUFFERED="1",
                    EMOLABEL_SER_ENABLED="0", EMOLABEL_CLIP_SCREEN="1", CUDA_VISIBLE_DEVICES="", HF_HUB_OFFLINE="1")
         for secret_key in ("HF_TOKEN", "EMOLABEL_HF_TOKEN"):
@@ -81,44 +86,102 @@ def run(request):
         watchdog = threading.Timer(7200, proc.kill)
         watchdog.daemon = True
         watchdog.start()
-        try:
-            proc.stdin.write(json.dumps(request, allow_nan=False))
-            proc.stdin.close()
-            for line in proc.stdout:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                if event.get("status") in ("complete","failed"):
-                    final = event
-                elif event.get("status") in ("download","analysis"):
-                    write_job(batch, event)
-            rc = proc.wait(timeout=30)
-            if not final or (rc and final["status"] != "failed"):
-                final = dict(status="failed", reason="worker")
-        finally:
-            watchdog.cancel()
-            if proc.poll() is None:
-                proc.kill()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-            for stream in (proc.stdin, proc.stdout):
-                if stream is not None:
+        state_lock = threading.Lock()
+        latest_event: dict = {"status": "download", "n": 0, "total": 0}
+        stream_by_key: dict[tuple, dict] = {}
+        stream_order: list[dict] = []
+        used_stream = False
+
+        def _publish_progress():
+            with state_lock:
+                snapshot = dict(latest_event)
+                ready_clips = [dict(c) for c in stream_order if "team_status" in c]
+                if ready_clips:
+                    snapshot["clips"] = ready_clips
+            write_job(batch, snapshot)
+
+        def _on_stream_result(_idx, _row):
+            _publish_progress()
+
+        with team_link.StreamingClassifier(on_result=_on_stream_result) as classifier:
+            try:
+                proc.stdin.write(json.dumps(request, allow_nan=False))
+                proc.stdin.close()
+                for line in proc.stdout:
                     try:
-                        stream.close()
-                    except OSError:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    status = event.get("status")
+                    if status in ("complete", "failed"):
+                        final = event
+                    elif status == "clip_ready":
+                        for raw_clip in event.get("clips") or ():
+                            if not isinstance(raw_clip, dict):
+                                continue
+                            key = _clip_key(raw_clip)
+                            if key in stream_by_key:
+                                continue
+                            clip_copy = dict(raw_clip)
+                            with state_lock:
+                                stream_by_key[key] = clip_copy
+                                stream_order.append(clip_copy)
+                            used_stream = True
+                            classifier.submit(clip_copy)
+                    elif status in ("download", "analysis"):
+                        with state_lock:
+                            latest_event = dict(event)
+                        _publish_progress()
+                rc = proc.wait(timeout=30)
+                if not final or (rc and final["status"] != "failed"):
+                    final = dict(status="failed", reason="worker")
+            finally:
+                watchdog.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
                         pass
-        final.setdefault("collect_elapsed_s", round(time.perf_counter() - run_started, 6))
-        if final["status"] == "complete" and final.get("clips"):
-            import team_link
-            total_clips = len(final["clips"])
-            def _checkpoint(n):
-                write_job(batch, dict(final, status="classifying", n=n, total=total_clips))
-            team_link.enrich(final, _checkpoint)
+                for stream in (proc.stdin, proc.stdout):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+            final.setdefault("collect_elapsed_s", round(time.perf_counter() - run_started, 6))
+            if final["status"] == "complete" and final.get("clips"):
+                total_clips = len(final["clips"])
+                def _checkpoint(n):
+                    write_job(batch, dict(final, status="classifying", n=n, total=total_clips))
+                if used_stream:
+                    for row in final["clips"]:
+                        key = _clip_key(row)
+                        with state_lock:
+                            already_queued = key in stream_by_key
+                            if not already_queued:
+                                clip_copy = dict(row)
+                                stream_by_key[key] = clip_copy
+                                stream_order.append(clip_copy)
+                        if not already_queued:
+                            classifier.submit(clip_copy)
+                    try:
+                        classifier.finish(on_progress=_checkpoint)
+                    except Exception as exc:
+                        final["classifier_error"] = type(exc).__name__
+                    final["classify_elapsed_s"] = getattr(classifier, "elapsed_s", 0.0)
+                    for row in final["clips"]:
+                        done_row = stream_by_key.get(_clip_key(row))
+                        if done_row and "team" in done_row:
+                            row["team"] = done_row["team"]
+                            row["team_status"] = done_row["team_status"]
+                        else:
+                            row.setdefault("team", {"status": "error", "review_reasons": ["worker_failed"]})
+                            row["team_status"] = row["team"]["status"]
+                else:
+                    team_link.enrich(final, _checkpoint)
         final["total_elapsed_s"] = round(time.perf_counter() - run_started, 6)
         write_job(batch, final)
     except Exception:

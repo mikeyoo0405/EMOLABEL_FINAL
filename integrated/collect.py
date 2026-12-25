@@ -135,7 +135,7 @@ def _stage_timings(db, batch, downloads, processed, collect_elapsed_s):
     return result
 
 
-def collect(request, progress):
+def collect(request, progress, *, on_clips=None):
     started = time.perf_counter()
     batch = request["batch"]
     if not re.fullmatch("integrated-[0-9a-f]{24}", batch):
@@ -158,6 +158,27 @@ def collect(request, progress):
     faster.identity(ROOT)
     with closing(open_database(resolve_inside_project(ROOT, "data/emolabel2.sqlite3"))) as db:
         initialize_schema(db)
+        emitted_cids: set[str] = set()
+
+        def _attach_speech(clip_list):
+            texts = dict(db.execute("""SELECT d.candidate_id,d.transcript
+                FROM clip_selection_decisions d JOIN batch_items b USING(run_id)
+                WHERE b.batch_id=? AND d.decision_status='selected'""", (batch,)))
+            for clip in clip_list:
+                clip["speech"] = texts.get(clip["candidate_id"]) or ""
+
+        def _emit_ready(clip_list):
+            fresh = []
+            for clip in clip_list:
+                cid = clip["candidate_id"]
+                if cid in emitted_cids:
+                    continue
+                emitted_cids.add(cid)
+                fresh.append(dict(clip))
+            if fresh and on_clips is not None:
+                _attach_speech(fresh)
+                on_clips(fresh)
+
         payload["_phase_callback"] = lambda _: progress("analysis")
         progress("download")
         if request["kind"] == "channel":
@@ -166,22 +187,21 @@ def collect(request, progress):
             payload["_phase_callback"] = progress
             new_clips = {}
             def count_clips(source_hash):
-                for clip in reviewable(db, batch, ROOT, source_hash):
+                video_clips = reviewable(db, batch, ROOT, source_hash)
+                for clip in video_clips:
                     new_clips[clip["candidate_id"]] = clip
+                _emit_ready(video_clips)
                 return len(new_clips)
             progress("download", 0, target)
             result = run_channel_workflow(db, ROOT, payload, key, team=True,
                          review_count=count_clips, progress=lambda n, t: progress("download", n, t))
             clips = sorted(new_clips.values(), key=lambda c: bool(c["flags"]))
         else:
+            payload["_video_ready_callback"] = lambda _item: _emit_ready(selected(db, batch))
             result = run_url_workflow(db, ROOT, payload, team=True)
             clips = selected(db, batch)
         # Use only this run's automatic text, never a later human transcript edit.
-        texts = dict(db.execute("""SELECT d.candidate_id,d.transcript
-            FROM clip_selection_decisions d JOIN batch_items b USING(run_id)
-            WHERE b.batch_id=? AND d.decision_status='selected'""", (batch,)))
-        for clip in clips:
-            clip["speech"] = texts.get(clip["candidate_id"]) or ""
+        _attach_speech(clips)
         downloads = result["downloads"]["items"]
         processed = result["batch"]["items"]
         collect_elapsed_s = time.perf_counter() - started
@@ -201,7 +221,11 @@ def main():
     def send(message):
         print(json.dumps(message, ensure_ascii=True), flush=True)
     try:
-        send(collect(request, lambda status, n=0, total=0: send(dict(status=status, n=n, total=total))))
+        send(collect(
+            request,
+            lambda status, n=0, total=0: send(dict(status=status, n=n, total=total)),
+            on_clips=lambda clips: send(dict(status="clip_ready", clips=clips)),
+        ))
     except Exception as exc:
         reason = "key" if str(exc) == "missing_key" else (
             "input" if isinstance(exc, ValueError) else type(exc).__name__)
