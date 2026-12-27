@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import sqlite3
 
@@ -313,6 +314,19 @@ def progress_rows(connection: sqlite3.Connection) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def _configured_download_workers() -> int:
+    raw = os.environ.get("EMOLABEL_DOWNLOAD_WORKERS", "").strip()
+    if raw.isascii() and raw.isdigit():
+        return max(1, min(4, int(raw)))
+    return 2
+
+
+def _configured_channel_workers() -> int:
+    if os.environ.get("EMOLABEL_CHANNEL_PREFETCH", "").strip() == "1":
+        return _configured_download_workers()
+    return 1
+
+
 def run_url_workflow(connection: sqlite3.Connection, project_root: Path, payload: dict, *, team=False) -> dict:
     urls = payload.get("urls")
     if not isinstance(urls, list) or not urls:
@@ -327,12 +341,58 @@ def run_url_workflow(connection: sqlite3.Connection, project_root: Path, payload
             invalid.append({"input": str(value), "error": str(exc)})
     entries = list(unique.items())
     register_urls(connection, entries)
-    options = {'item_callback':payload['_download_item_callback']} if payload.get('_download_item_callback') else {}
-    downloads = download_registered_urls(connection, project_root, [item[0] for item in entries], public_access=True, **options)
-    return _run_downloaded_batch(connection, project_root, payload, downloads, {
+    extra = {
         "invalid_inputs": invalid, "input_count": len(urls), "unique_count": len(entries),
         "duplicate_input_count": len(urls) - len(invalid) - len(entries),
-    }, team=team, direct=True)
+    }
+    if team:
+        analyzed_paths: set[str] = set()
+        batch: dict = {"items": []}
+        item_cb = payload.get("_download_item_callback")
+        video_ready_cb = payload.get("_video_ready_callback")
+
+        def analyze_on_complete(item):
+            nonlocal batch
+            if item_cb is not None:
+                item_cb(item)
+            if item.get("status") not in ("completed", "skipped_existing"):
+                return
+            out_path = item.get("output_path")
+            if not out_path or out_path in analyzed_paths:
+                return
+            analyzed_paths.add(out_path)
+            if payload.get("_phase_callback"):
+                payload["_phase_callback"]("analysis")
+            single = dict(payload, _phase_callback=None, incremental=True)
+            res = _run_downloaded_batch(
+                connection, project_root, single, {"items": [item]}, {}, team=True, direct=True,
+            )["batch"]
+            if res.get("items"):
+                batch = res
+            if video_ready_cb is not None:
+                video_ready_cb(item)
+
+        downloads = download_registered_urls(
+            connection, project_root, [item[0] for item in entries],
+            public_access=True, item_callback=analyze_on_complete,
+            concurrency=_configured_download_workers(),
+        )
+        remaining = [
+            item for item in downloads.get("items", [])
+            if item.get("status") in ("completed", "skipped_existing")
+            and item.get("output_path")
+            and item["output_path"] not in analyzed_paths
+        ]
+        if remaining:
+            res = _run_downloaded_batch(
+                connection, project_root, payload, {"items": remaining}, {}, team=True, direct=True,
+            )["batch"]
+            if res and res.get("items"):
+                batch = res
+        return {"downloads": downloads, "batch": batch, **extra}
+    options = {'item_callback':payload['_download_item_callback']} if payload.get('_download_item_callback') else {}
+    downloads = download_registered_urls(connection, project_root, [item[0] for item in entries], public_access=True, **options)
+    return _run_downloaded_batch(connection, project_root, payload, downloads, extra, team=team, direct=True)
 
 
 def run_channel_workflow(
@@ -402,12 +462,15 @@ def run_channel_workflow(
             batch = _run_downloaded_batch(connection, project_root, single,
                          {"items": [item]}, {}, team=True)["batch"]
             ready = review_count(item["file_hash"])
+            if payload.get("_video_ready_callback"):
+                payload["_video_ready_callback"](item)
             if progress:
                 progress(ready, target_count)
         downloads = download_registered_urls(
             connection, project_root, list(dict.fromkeys(vid for vid, _ in entries)),
             max_new_successes=limit, public_access=True, item_callback=analyze,
-            stop_when=lambda: ready >= target_count)
+            stop_when=lambda: ready >= target_count,
+            concurrency=_configured_channel_workers())
         received = sum(item["status"]=="completed" for item in downloads["items"])
         limited = received>=limit or discovery.get("has_more",False)
         return dict(downloads=downloads, batch=batch, channel_discovery=discovery,

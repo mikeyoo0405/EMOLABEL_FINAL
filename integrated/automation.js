@@ -789,9 +789,15 @@
       if (job.status !== 'complete') {
         run.disabled = true;
         if (++pollAttempts > 3600) throw new Error('수집 대기 시간을 초과했습니다.');
+        if (Array.isArray(job.clips) && job.clips.length) {
+          currentJob = {...job, batch: job.batch || id};
+          renderFilterBar();
+          renderCandidateList();
+        }
+        const readyNote = Array.isArray(job.clips) && job.clips.length ? ' · 완료 후보 ' + job.clips.length + '개' : '';
         const phase = job.status === 'analysis' ? '발화 구간 추출 중…' : '영상 수집 중…';
-        setStatus(progress, job.status === 'classifying' ? '성별·감정 분석 ' + job.n + ' / ' + job.total + '개' :
-          (job.total ? '검수 클립 ' + job.n + ' / ' + job.total + '개 · ' + phase : phase), 'busy');
+        setStatus(progress, job.status === 'classifying' ? '성별·감정 분석 ' + job.n + ' / ' + job.total + '개' + readyNote :
+          (job.total ? '검수 클립 ' + job.n + ' / ' + job.total + '개 · ' + phase + readyNote : phase + readyNote), 'busy');
         pollTimer = setTimeout(() => refresh(id), 2000);
         return;
       }
